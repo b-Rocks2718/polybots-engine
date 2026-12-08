@@ -24,6 +24,7 @@ use crate::restarts::{Bank, Page, Rules};
 use crate::state::{self as device};
 use crate::step;
 use crate::tables::DeviceTables;
+use engine_fast::from_view::{self, Extras, Fill, ViewConfig};
 use engine_fast::reset::{self, Config};
 use engine_fast::state::Game;
 use engine_fast::tables::Tables;
@@ -724,6 +725,53 @@ impl GpuBatch {
         }
         let block = self.device.download(slot)?;
         device::from_device(&block, s.start.as_ref().unwrap()).map(Some)
+    }
+
+    /// `load_game` of the shadow game `Game::from_view` builds from `view`, `extras` and the
+    /// belief `fill`, as `Batch::load_view`.
+    pub fn load_view(
+        &mut self,
+        slot: usize,
+        view: &View,
+        config: &ViewConfig,
+        extras: &Extras,
+        fill: &Fill,
+    ) -> Result<(), String> {
+        if slot >= self.slots.len() {
+            return Err("slot out of range".into());
+        }
+        let game = Game::from_view(
+            view,
+            config,
+            extras,
+            fill,
+            &self.rules.catalog,
+            &self.rules.tables,
+        )?;
+        self.load_game(slot, game)
+    }
+
+    /// `load_view` into `dst` of what the player to move in `src` sees, as
+    /// `Batch::load_view_of`: `src`'s view, legal rows and embassy rows, its game's conditions,
+    /// and `fill` for the rest.
+    pub fn load_view_of(&mut self, dst: usize, src: usize, fill: &Fill) -> Result<(), String> {
+        if dst >= self.slots.len() || src >= self.slots.len() {
+            return Err("slot out of range".into());
+        }
+        self.sync()?;
+        if self.slots[src].status != Status::Playing {
+            return Err("the source slot holds no game in play".into());
+        }
+        let game = self.game(src)?.ok_or("the source slot holds no game")?;
+        let view = self.view(src)?.ok_or("the source slot has no view")?.clone();
+        let moves = self.moves(src).to_vec();
+        let config = ViewConfig::of(&game).ok_or("the source game records no conditions")?;
+        let embassies = from_view::embassies(&game, &view);
+        let extras = Extras {
+            moves: Some(&moves),
+            embassies: &embassies,
+        };
+        self.load_view(dst, &view, &config, &extras, fill)
     }
 
     /// The state of the game in `slot` as JSON (`Game::export` of `game`), which `load_state`

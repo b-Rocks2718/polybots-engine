@@ -653,6 +653,12 @@ impl Game {
         self.fixed.rest["game"]["rules"]["sha256"].as_str()
     }
 
+    /// The conditions the game was started with (the checkpoint's `config`: rules, seed, size,
+    /// map, mode, tribes, action_limit), Null where the state does not record them.
+    pub fn start_config(&self) -> &Value {
+        &self.fixed.rest["config"]
+    }
+
     /// The continents map generation recorded (board.continents, carried untyped).
     pub fn continents(&self) -> &Value {
         &self.fixed.rest["game"]["state"]["board"]["continents"]

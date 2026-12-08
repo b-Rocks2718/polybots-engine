@@ -1,5 +1,5 @@
 """The search calls of `engine_fast.Batch`: `copy_slots` / `clone_slot`, `snapshot` /
-`restore`, `export_state` / `load_state` and `max_moves`, on the cpu backend and, in a package
+`restore`, `export_state` / `load_state`, `load_view` and `max_moves`, on the cpu backend and, in a package
 built with the `cuda` feature and a GPU at hand, on the gpu backend against the cpu's.
 
 A copied, restored or loaded slot must hand out exactly the arrays of the slot it came from,
@@ -156,6 +156,28 @@ class SearchTest(unittest.TestCase):
                 batch.load_state(0, "{}")
             self.assertIsNone(engine_fast.Batch(games=1).export_state(0))
 
+    def test_a_shadow_of_a_seats_view_shows_that_view(self):
+        for backend in BACKENDS:
+            batch = started(backend, games=8, steps=40)
+            playing = np.flatnonzero(batch.status() == 1)[:4]
+            for k, src in enumerate(playing):
+                batch.load_view(4 + k, int(src), fill={"seed": 5, "stars": {}, "dead": []})
+            status, _, offsets, moves, tiles, scalars, players, tech = arrays(batch)
+            exact = 0
+            for k, src in enumerate(playing):
+                self.assertEqual(status[4 + k], 1)
+                for a in (tiles, players, tech):
+                    np.testing.assert_array_equal(a[4 + k], a[src], err_msg=f"{backend} {src}")
+                exact += np.array_equal(moves[offsets[4 + k]:offsets[5 + k]], moves[offsets[src]:offsets[src + 1]])
+            self.assertGreaterEqual(exact, len(playing) - 1)
+            n = 11 * 11
+            for bad in ({"colour": 1}, {"tiles": np.zeros((n - 1, 9))}, {"units": [[n, 1, 1, 0, 0, 0]]},
+                        {"units": [[0, 1, 1]]}):
+                with self.assertRaises((ValueError, TypeError)):
+                    batch.load_view(7, int(playing[0]), fill=bad)
+            with self.assertRaises(ValueError):  # an empty source
+                engine_fast.Batch(games=2, backend=backend).load_view(0, 1)
+
     def test_max_moves(self):
         self.assertIsNone(engine_fast.Batch(games=1).max_moves)
         for bad in (0, 32, 100, 3000, 32768):
@@ -186,8 +208,10 @@ class GpuAgainstCpuTest(unittest.TestCase):
                 for b, s in zip((cpu, gpu), snaps):
                     b.restore(s, slots=[4, 5, 6, 7])
                 state = cpu.export_state(3)
+                src = int(np.flatnonzero(cpu.status() == 1)[0])
                 for b in (cpu, gpu):
                     b.load_state(9, state)
+                    b.load_view(10, src, fill={"seed": 2})
 
 
 if __name__ == "__main__":

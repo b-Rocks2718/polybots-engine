@@ -5,6 +5,7 @@
 //! both take the same moves; writing to a copy never changes its source.
 
 use engine_fast::contract;
+use engine_fast::from_view::Fill;
 use engine_fast::reset::Config;
 use engine_fast_batch::{Applied, Batch, Status, SKIP};
 
@@ -231,4 +232,84 @@ fn a_loaded_state_plays_in_step_with_the_game_it_was_exported_from() {
     assert!(b.load_state(0, &serde_json::json!({"game": 1})).is_err());
     assert_eq!(b.export_state(0), before);
     assert!(b.load_state(n, &a.export_state(0).unwrap()).is_err());
+}
+
+/// What a seat may know of the other seats (their stars, techs and whether they are out),
+/// as a belief for `load_view_of`.
+fn known_fill(g: &engine_fast::state::Game) -> Fill {
+    let viewer = g.players[g.current_player_index as usize].action.id;
+    let others = g
+        .players
+        .iter()
+        .filter(|p| p.action.id != viewer && p.action.id != 255);
+    Fill {
+        stars: others.clone().map(|p| (p.action.id, p.action.currency)).collect(),
+        techs: others
+            .clone()
+            .map(|p| (p.action.id, p.available_tech.to_vec()))
+            .collect(),
+        dead: others
+            .filter(|p| {
+                !g.tiles
+                    .iter()
+                    .any(|x| x.owner == p.action.id && x.improvement.is_some_and(|m| m.kind == 1))
+            })
+            .map(|p| p.action.id)
+            .collect(),
+        ..Fill::default()
+    }
+}
+
+#[test]
+fn a_shadow_of_a_seats_view_offers_its_legal_list() {
+    let n = 12;
+    let mut b = played(n, 0, 41);
+    // slots n.. hold the shadows of slots 0..n
+    let mut c = Batch::new(CATALOG, 2 * n, 2).unwrap();
+    let mut rng = Rng(43);
+    let mut applied = vec![Applied::Skipped; n];
+    let (mut checked, mut exact_fogged) = (0, 0);
+    for round in 0..8 {
+        for k in 0..n {
+            if b.status(k) != Status::Playing {
+                continue;
+            }
+            // fully explored: the shadow's list and view are the game's
+            let mut open = b.game(k).unwrap().clone();
+            let viewer = open.players[open.current_player_index as usize].action.id;
+            for i in 0..open.tiles.len() {
+                if !open.tiles[i].explorers.contains(&viewer) {
+                    open.tile_mut(i).explorers.push(viewer);
+                }
+            }
+            let fill = known_fill(&open);
+            c.load_game(k, open).unwrap();
+            c.load_view_of(n + k, k, &fill).unwrap();
+            let at = format!("round {round}, slot {k}");
+            assert_eq!(c.status(n + k), Status::Playing, "{at}");
+            assert_eq!(c.moves(n + k), c.moves(k), "{at}: explored rows");
+            assert_eq!(c.view(n + k), c.view(k), "{at}: explored view");
+            // fogged: the shadow shows the same view; its list is the game's unless a hidden
+            // tile or unit changes it (`tests/from_view.rs` measures how often)
+            let fill = known_fill(b.game(k).unwrap());
+            let state = b.export_state(k).unwrap();
+            c.load_state(k, &state).unwrap();
+            c.load_view_of(n + k, k, &fill).unwrap();
+            assert_eq!(c.view(n + k), c.view(k), "{at}: fogged view");
+            checked += 1;
+            exact_fogged += usize::from(c.moves(n + k) == c.moves(k));
+        }
+        for _ in 0..15 {
+            let m = moves(&b, &mut rng);
+            b.step(&m, &mut applied).unwrap();
+        }
+    }
+    assert!(checked > 50, "{checked} decisions checked");
+    assert!(exact_fogged * 10 >= checked * 8, "{exact_fogged} of {checked} fogged lists exact");
+    eprintln!("{exact_fogged} of {checked} fogged lists exact");
+    // refused: an empty source, a slot out of range; nothing changes
+    let mut e = Batch::new(CATALOG, 2, 1).unwrap();
+    assert!(e.load_view_of(0, 1, &Fill::default()).is_err());
+    assert!(c.load_view_of(0, 2 * n, &Fill::default()).is_err());
+    assert!(c.load_view_of(2 * n, 0, &Fill::default()).is_err());
 }

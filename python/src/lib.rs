@@ -2,6 +2,7 @@
 //! the GPU backend. README.md here documents every call. Every array is a fresh copy
 //! owned by the caller, except the GPU's `device_arrays`, which are device memory.
 
+use ::engine_fast::from_view::{Fill, TileFill, UnitFill};
 use ::engine_fast::reset::Config;
 use ::engine_fast::state::Game;
 use ::engine_fast::view::{View, TILE_PLANES};
@@ -158,6 +159,9 @@ impl Inner {
     fn load_game(&mut self, slot: usize, game: Game) -> Result<(), String> {
         each!(self, b => b.load_game(slot, game))
     }
+    fn load_view_of(&mut self, dst: usize, src: usize, fill: &Fill) -> Result<(), String> {
+        each!(self, b => b.load_view_of(dst, src, fill))
+    }
     fn export_state(&mut self, slot: usize) -> Result<Option<serde_json::Value>, String> {
         match self {
             Inner::Cpu(b) => Ok(b.export_state(slot)),
@@ -165,6 +169,76 @@ impl Inner {
             Inner::Gpu(b) => b.export_state(slot),
         }
     }
+}
+
+/// The belief `Batch.load_view` takes, from a dict whose keys are all optional (`Fill`):
+/// `seed` int; `stars` {seat: stars}; `techs` {seat: [tech ids]}; `tiles` rows of nine ints
+/// per board tile (terrain, climate, resource, improvement, level, owner, capital_of, road,
+/// effects bits); `units` rows of six ints (tile, kind, owner, health in tenths or 0 for
+/// full, veteran, effects bits); `health` {tile: tenths}; `peace_offered` [seats]; `dead`
+/// [seats]; `decisions` int.
+fn fill_of(d: Option<&Bound<'_, pyo3::types::PyDict>>, tiles: usize) -> PyResult<Fill> {
+    let mut f = Fill::default();
+    let Some(d) = d else { return Ok(f) };
+    for (k, v) in d.iter() {
+        let key: String = k.extract()?;
+        match key.as_str() {
+            "seed" => f.seed = Some(v.extract()?),
+            "stars" => f.stars = v.extract::<std::collections::BTreeMap<i32, i32>>()?.into_iter().collect(),
+            "techs" => f.techs = v.extract::<std::collections::BTreeMap<i32, Vec<i32>>>()?.into_iter().collect(),
+            "tiles" => {
+                let rows: Vec<Vec<i64>> = v.call_method0("tolist").unwrap_or(v.clone()).extract()?;
+                if rows.len() != tiles || rows.iter().any(|r| r.len() != 9) {
+                    return Err(refuse(format!("fill tiles: {tiles} rows of nine")));
+                }
+                let n = |x: i64| i32::try_from(x).map_err(|_| refuse("fill tiles: a value out of range".into()));
+                f.tiles = Some(
+                    rows.iter()
+                        .map(|r| {
+                            Ok(TileFill {
+                                terrain: n(r[0])?,
+                                climate: n(r[1])?,
+                                resource: n(r[2])?,
+                                improvement: n(r[3])?,
+                                level: n(r[4])?,
+                                owner: n(r[5])?,
+                                capital_of: n(r[6])?,
+                                road: r[7] != 0,
+                                effects: i16::try_from(r[8]).map_err(|_| refuse("fill tiles: effects bits".into()))?,
+                            })
+                        })
+                        .collect::<PyResult<_>>()?,
+                );
+            }
+            "units" => {
+                let rows: Vec<Vec<i64>> = v.call_method0("tolist").unwrap_or(v.clone()).extract()?;
+                let n = |x: i64| i32::try_from(x).map_err(|_| refuse("fill units: a value out of range".into()));
+                f.units = rows
+                    .iter()
+                    .map(|r| {
+                        if r.len() != 6 {
+                            return Err(refuse("fill units: rows of six".into()));
+                        }
+                        let tile = usize::try_from(r[0]).ok().filter(|&t| t < tiles);
+                        Ok(UnitFill {
+                            tile: tile.ok_or_else(|| refuse("fill units: a tile off the board".into()))?,
+                            kind: n(r[1])?,
+                            owner: n(r[2])?,
+                            health: n(r[3])?,
+                            veteran: r[4] != 0,
+                            effects: i16::try_from(r[5]).map_err(|_| refuse("fill units: effects bits".into()))?,
+                        })
+                    })
+                    .collect::<PyResult<_>>()?;
+            }
+            "health" => f.health = v.extract::<std::collections::BTreeMap<usize, i32>>()?.into_iter().collect(),
+            "peace_offered" => f.peace_offered = v.extract()?,
+            "dead" => f.dead = v.extract()?,
+            "decisions" => f.decisions = Some(v.extract()?),
+            other => return Err(refuse(format!("fill: unknown key {other:?}"))),
+        }
+    }
+    Ok(f)
 }
 
 /// Slots saved by `Batch.snapshot`, in host memory (cpu backend) or device memory (gpu
@@ -916,6 +990,31 @@ impl Batch {
             inner.load_game(slot, game)
         })
         .map_err(refuse)
+    }
+
+    /// Put into `slot` a shadow game built from what the player to move in `src` sees (its
+    /// view, legal moves and embassies) and the belief `fill` (a dict, all keys optional:
+    /// `seed`, `stars` {seat: n}, `techs` {seat: [ids]}, `tiles` (size*size, 9), `units`
+    /// (n, 6), `health` {tile: tenths}, `peace_offered`, `dead`, `decisions`) for what it
+    /// hides; the defaults are those of `Game::from_view`. The shadow's legal moves are
+    /// `src`'s wherever they read only what the view shows and the fill states. `src` is
+    /// not changed; `slot` may be `src`.
+    #[pyo3(signature = (slot, src, fill=None))]
+    fn load_view(
+        &mut self,
+        py: Python<'_>,
+        slot: usize,
+        src: usize,
+        fill: Option<&Bound<'_, pyo3::types::PyDict>>,
+    ) -> PyResult<()> {
+        let n = self.inner.len();
+        if slot >= n || src >= n {
+            return Err(refuse(format!("slot {} out of range", slot.max(src))));
+        }
+        let fill = fill_of(fill, (self.size * self.size) as usize)?;
+        let inner = &mut self.inner;
+        py.allow_threads(|| inner.load_view_of(slot, src, &fill))
+            .map_err(refuse)
     }
 
     /// Per slot: 0 empty, 1 playing, 2 ended, 3 truncated, 4 refused, 5 failed (`STATUS`).

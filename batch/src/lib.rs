@@ -12,6 +12,7 @@
 pub mod outputs;
 pub mod table;
 
+use engine_fast::from_view::{self, Extras, Fill, ViewConfig};
 use engine_fast::menu::{self, Cand};
 use engine_fast::reset::{self, Config};
 use engine_fast::state::Game;
@@ -385,6 +386,43 @@ impl Batch {
         }
         let game = Game::import(state)?;
         self.load_game(slot, game)
+    }
+
+    /// `load_game` of the shadow game `Game::from_view` builds from `view` (one seat's view,
+    /// `extras` and the belief `fill` for what the view hides): a search root for a player that
+    /// sees only its own view.
+    pub fn load_view(
+        &mut self,
+        slot: usize,
+        view: &View,
+        config: &ViewConfig,
+        extras: &Extras,
+        fill: &Fill,
+    ) -> Result<(), String> {
+        if slot >= self.slots.len() {
+            return Err("slot out of range".into());
+        }
+        let game = Game::from_view(view, config, extras, fill, &self.catalog, &self.tables)?;
+        self.load_game(slot, game)
+    }
+
+    /// `load_view` into `dst` of what the player to move in `src` sees: `src`'s view, legal
+    /// rows and embassy rows, its game's conditions, and `fill` for the rest. `src` is not
+    /// changed; `dst` may be `src`.
+    pub fn load_view_of(&mut self, dst: usize, src: usize, fill: &Fill) -> Result<(), String> {
+        let s = self.slots.get(src).ok_or("slot out of range")?;
+        let (Some(game), Status::Playing) = (s.game.as_ref(), s.status) else {
+            return Err("the source slot holds no game in play".into());
+        };
+        let view = &s.view;
+        let config = ViewConfig::of(game).ok_or("the source game records no conditions")?;
+        let embassies = from_view::embassies(game, view);
+        let extras = Extras {
+            moves: Some(&s.moves),
+            embassies: &embassies,
+        };
+        let shadow = Game::from_view(view, &config, &extras, fill, &self.catalog, &self.tables)?;
+        self.load_game(dst, shadow)
     }
 
     /// The state of the game in `slot` as JSON (`Game::export`), which `load_state` takes back;

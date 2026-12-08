@@ -71,6 +71,46 @@ pub struct ViewConfig {
     pub action_limit: u32,
 }
 
+impl ViewConfig {
+    /// The conditions `game` was started with (its checkpoint's `config`), as its seats are
+    /// told them; None for a state that does not record them.
+    pub fn of(game: &Game) -> Option<ViewConfig> {
+        let c = game.start_config();
+        let int = |k: &str| c[k].as_i64().and_then(|v| i32::try_from(v).ok());
+        Some(ViewConfig {
+            size: int("size")?,
+            map: int("map")?,
+            mode: int("mode")?,
+            tribes: c["tribes"]
+                .as_array()?
+                .iter()
+                .map(|t| t.as_i64().and_then(|v| i32::try_from(v).ok()))
+                .collect::<Option<_>>()?,
+            action_limit: u32::try_from(c["action_limit"].as_u64()?).ok()?,
+        })
+    }
+}
+
+/// The embassy rows `Extras::embassies` takes, as the viewer of `view` is shown them in `game`
+/// (the `progression` output's "embassy" rows): per seat the view has met, that seat's embassy
+/// level with the viewer and the viewer's with it.
+pub fn embassies(game: &Game, view: &View) -> Vec<(i32, i32, i32)> {
+    let level = |of: i32, other: i32| {
+        game.player(of)
+            .and_then(|p| p.relation(other))
+            .map_or(0, |r| r.embassy_level)
+    };
+    let me = i32::from(view.viewer);
+    view.players
+        .iter()
+        .skip(1)
+        .map(|p| {
+            let s = i32::from(p.seat);
+            (s, level(me, s), level(s, me))
+        })
+        .collect()
+}
+
 /// Parts of the seat's public screen the `View` struct does not hold. Each is optional.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Extras<'a> {

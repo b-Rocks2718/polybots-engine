@@ -13,7 +13,7 @@
 //! Every check also passes the legal rows the seat was shown (`Extras::moves`), as the Arena
 //! does; the counts without them are reported beside.
 
-use engine_fast::from_view::{Extras, Fill, TileFill, UnitFill, ViewConfig};
+use engine_fast::from_view::{embassies, Extras, Fill, TileFill, UnitFill, ViewConfig};
 use engine_fast::menu;
 use engine_fast::reset::{reset, Config};
 use engine_fast::state::Game;
@@ -127,23 +127,6 @@ fn oracle_fill(g: &Game, viewer: i32) -> Fill {
         });
     }
     f
-}
-
-fn embassies(g: &Game, v: &View) -> Vec<(i32, i32, i32)> {
-    let level = |of: i32, other: i32| {
-        g.player(of)
-            .and_then(|p| p.relation(other))
-            .map_or(0, |r| r.embassy_level)
-    };
-    let me = i32::from(v.viewer);
-    v.players
-        .iter()
-        .skip(1)
-        .map(|p| {
-            let s = i32::from(p.seat);
-            (s, level(me, s), level(s, me))
-        })
-        .collect()
 }
 
 #[derive(Default, Debug)]
@@ -354,6 +337,7 @@ fn play(config: &Config, decisions: usize, t: &Tables, tallies: &mut [Tally; 6])
         tribes: config.tribes.clone(),
         action_limit: config.action_limit,
     };
+    assert_eq!(ViewConfig::of(&g).as_ref(), Some(&vc), "the state's own conditions");
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ config.seed as u64);
     for _ in 0..decisions {
         if engine_fast::queries::winner(&g).unwrap().is_some() {
