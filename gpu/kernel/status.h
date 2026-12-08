@@ -100,7 +100,7 @@ EF_BIG EfResult ef_slot_step(EfGame *g, const EfTables *t, EfMenuWork *w, EfMenu
                              int32_t *status, int32_t *winner) {
     if (index < 0 || index >= m->len) return ef_err(EF_ERR_INVARIANT, __LINE__);
     EfMove move;
-    ef_move_of_row(g, &m->rows[index], &move);
+    ef_move_of_row(g, &EF_ROWS(m)[index], &move);
     int32_t elapsed;
     EF_TRY(ef_advance(g, t, &move, &elapsed));
     return ef_refresh(g, t, w, m, view, status, winner);

@@ -1,6 +1,5 @@
 //! Rule tables, compiled from rule data in the engine's own format (`Rules`, the files in
-//! `rules/`) or from the game's own rule asset (which a checkpoint made from it carries as
-//! `game.catalog_json`; `game_rules` reads it). Both give the same tables. Parsing is
+//! `rules/`). (This fork does not read the game's own rule asset.) Parsing is
 //! strict: a key the engine does not know is refused, so a change to the data cannot silently
 //! drop a rule. Entries are stored by id (the game's enum id); names map to ids.
 
@@ -147,7 +146,7 @@ impl<'de> Deserialize<'de> for Abilities {
 }
 
 /// A unit kind. The rule types below are the engine's own rule format (`rules/`), field for
-/// field: only what the engine reads, typed. `game_rules` reads the game's asset into them.
+/// field: only what the engine reads, typed.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnitData {
@@ -428,8 +427,6 @@ fn resolve<T>(
 /// Which rule data a `Tables` was compiled from.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Source {
-    /// the game's asset, which a new game's state carries in full (`catalog_json`)
-    Game,
     /// a rule file in the engine's format, which a new game's state names (`rules`)
     Own { name: String, sha256: String },
 }
@@ -575,8 +572,8 @@ impl Tables {
 pub const MAX_ID_BLOCK: usize = 64;
 
 impl Tables {
-    /// Compiles rule data: a rule file in the engine's format (it has a top-level `format` key,
-    /// which the game's asset does not) or the game's asset (a checkpoint's `game.catalog_json`).
+    /// Compiles rule data: a rule file in the engine's format (it has a top-level `format` key).
+    /// Anything else, the game's own asset included, is refused.
     pub fn compile(text: &str) -> Result<Tables, String> {
         let head: BTreeMap<String, serde::de::IgnoredAny> =
             serde_json::from_str(text).map_err(|e| format!("rules: {e}"))?;
@@ -588,7 +585,8 @@ impl Tables {
                 .collect();
             (rules, Source::Own { name, sha256 })
         } else {
-            (crate::game_rules::read(text)?, Source::Game)
+            // this fork reads rule files in the engine's own format only
+            return Err("rules: not a rule file in the engine's format (no `format` key)".into());
         };
         Tables::build(rules, text_digest(text), source)
     }

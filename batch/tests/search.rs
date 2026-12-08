@@ -1,0 +1,234 @@
+//! The search primitives of the CPU batch: `copy_slots` / `clone_slot`, `snapshot` /
+//! `restore`, and `load_state` / `export_state`. A copied, restored or loaded slot must be
+//! the slot it came from in every observable (status, winner, reason, legal rows, view and
+//! the whole state, by its canonical digest), and must play on in exact step with it when
+//! both take the same moves; writing to a copy never changes its source.
+
+use engine_fast::contract;
+use engine_fast::reset::Config;
+use engine_fast_batch::{Applied, Batch, Status, SKIP};
+
+const CATALOG: &str = include_str!("../../rules/rules-124.json");
+
+fn config(k: usize) -> Config {
+    let seats = 2 + k % 3;
+    Config {
+        rules: 124,
+        seed: 500 + k as i32,
+        size: [8, 11, 16][k % 3],
+        map: 1 + (k % 6) as i32,
+        mode: 4,
+        tribes: (0..seats).map(|s| [2, 3, 5, 7, 9, 12][(k + s) % 6]).collect(),
+        action_limit: 400,
+    }
+}
+
+/// A seeded stream of move choices.
+struct Rng(u64);
+
+impl Rng {
+    fn pick(&mut self, n: usize) -> i32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        if n == 0 {
+            SKIP
+        } else {
+            ((self.0 >> 33) as usize % n) as i32
+        }
+    }
+}
+
+/// A move per slot, never Resign (kind 35) where another exists.
+fn moves(b: &Batch, rng: &mut Rng) -> Vec<i32> {
+    (0..b.len())
+        .map(|k| {
+            let rows = b.moves(k);
+            let keep: Vec<usize> = (0..rows.len()).filter(|&i| rows[i][0] != 35).collect();
+            if keep.is_empty() {
+                rng.pick(rows.len())
+            } else {
+                keep[rng.pick(keep.len()) as usize] as i32
+            }
+        })
+        .collect()
+}
+
+fn digest(b: &Batch, k: usize) -> Option<String> {
+    b.export_state(k).map(|v| contract::digest(&v))
+}
+
+/// Everything a caller can read of slot `a` of `x` equals slot `b` of `y`.
+fn same_slot(x: &Batch, a: usize, y: &Batch, b: usize, at: &str) {
+    assert_eq!(x.status(a), y.status(b), "{at}: status");
+    assert_eq!(x.reason(a), y.reason(b), "{at}: reason");
+    assert_eq!(x.winner(a), y.winner(b), "{at}: winner");
+    assert_eq!(x.moves(a), y.moves(b), "{at}: rows");
+    assert_eq!(x.view(a), y.view(b), "{at}: view");
+    assert_eq!(x.other_view(a).unwrap(), y.other_view(b).unwrap(), "{at}: other view");
+    assert_eq!(x.game(a), y.game(b), "{at}: state");
+    assert_eq!(digest(x, a), digest(y, b), "{at}: digest");
+}
+
+/// A batch of `n` games stepped `steps` times at random.
+fn played(n: usize, steps: usize, seed: u64) -> Batch {
+    let mut b = Batch::new(CATALOG, n, 4).unwrap();
+    let configs: Vec<(usize, Config)> = (0..n).map(|k| (k, config(k))).collect();
+    b.reset(&configs).unwrap();
+    let mut rng = Rng(seed);
+    let mut applied = vec![Applied::Skipped; n];
+    for _ in 0..steps {
+        let m = moves(&b, &mut rng);
+        b.step(&m, &mut applied).unwrap();
+    }
+    b
+}
+
+#[test]
+fn a_cloned_slot_plays_as_its_source_and_never_changes_it() {
+    for root in 0..6 {
+        // a root mid-game, fanned out to every other slot
+        let mut b = played(32, 0, 1);
+        let configs: Vec<(usize, Config)> = (0..32).map(|k| (k, config(root))).collect();
+        b.reset(&configs).unwrap();
+        let mut rng = Rng(root as u64 + 11);
+        let mut applied = vec![Applied::Skipped; 32];
+        for _ in 0..(20 + 13 * root) {
+            let mut m = vec![SKIP; 32];
+            m[0] = moves(&b, &mut rng)[0];
+            b.step(&m, &mut applied).unwrap();
+        }
+        if b.status(0) != Status::Playing {
+            continue;
+        }
+        let dst: Vec<usize> = (1..32).collect();
+        b.clone_slot(0, &dst).unwrap();
+        for &k in &dst {
+            same_slot(&b, 0, &b, k, &format!("root {root}, copy {k}"));
+        }
+        // the copies and the root take the same moves: identical to the end
+        let before = b.export_state(0);
+        for step in 0..150 {
+            let m0 = moves(&b, &mut rng)[0];
+            let m = vec![m0; 32];
+            b.step(&m, &mut applied).unwrap();
+            assert!(applied.iter().all(|a| *a == applied[0]));
+            for &k in &dst {
+                same_slot(&b, 0, &b, k, &format!("root {root}, step {step}, copy {k}"));
+            }
+        }
+        // a copy that alone takes moves leaves the root as it was
+        b.reset(&[(0, config(root))]).unwrap();
+        let root_state = b.export_state(0);
+        let mut c = played(1, 0, 3);
+        c.reset(&[(0, config(root))]).unwrap();
+        b.clone_slot(0, &[5]).unwrap();
+        for _ in 0..60 {
+            let mut m = vec![SKIP; 32];
+            m[5] = moves(&b, &mut rng)[5];
+            b.step(&m, &mut applied).unwrap();
+            assert_eq!(b.export_state(0), root_state, "root {root}: the source changed");
+        }
+        same_slot(&b, 0, &c, 0, &format!("root {root}: the untouched root"));
+        let _ = before;
+    }
+}
+
+#[test]
+fn copies_read_every_source_as_it_was_before_the_call() {
+    let b0 = played(6, 40, 5);
+    let mut b = played(6, 40, 5);
+    // a swap and a rotation in one call: each destination gets its source's old state
+    b.copy_slots(&[(0, 1), (1, 0), (2, 3), (3, 4), (4, 2)])
+        .unwrap();
+    for (d, s) in [(0, 1), (1, 0), (2, 3), (3, 4), (4, 2), (5, 5)] {
+        same_slot(&b, d, &b0, s, &format!("slot {d} from {s}"));
+    }
+    // refused: a destination named twice, a slot out of range; nothing changes
+    let mut c = played(6, 40, 5);
+    assert!(c.copy_slots(&[(0, 1), (0, 2)]).is_err());
+    assert!(c.copy_slots(&[(0, 6)]).is_err());
+    assert!(c.copy_slots(&[(6, 0)]).is_err());
+    for k in 0..6 {
+        same_slot(&c, k, &b0, k, &format!("refused copy, slot {k}"));
+    }
+}
+
+#[test]
+fn a_restored_snapshot_replays_bit_for_bit() {
+    let n = 12;
+    let mut b = played(n, 25, 9);
+    let snaps: Vec<_> = (0..n).map(|k| b.snapshot(k).unwrap()).collect();
+    let start: Vec<Option<String>> = (0..n).map(|k| digest(&b, k)).collect();
+    // a branch: N moves, recording every digest and row list on the way
+    let mut applied = vec![Applied::Skipped; n];
+    let mut seen = Vec::new();
+    let mut taken = Vec::new();
+    let mut rng = Rng(77);
+    for _ in 0..80 {
+        let m = moves(&b, &mut rng);
+        b.step(&m, &mut applied).unwrap();
+        seen.push(
+            (0..n)
+                .map(|k| (digest(&b, k), b.moves(k).to_vec(), b.status(k), b.winner(k)))
+                .collect::<Vec<_>>(),
+        );
+        taken.push(m);
+    }
+    for round in 0..2 {
+        for (k, snap) in snaps.iter().enumerate() {
+            b.restore(k, snap).unwrap();
+        }
+        for k in 0..n {
+            assert_eq!(digest(&b, k), start[k], "round {round}, slot {k}: restored");
+        }
+        for (step, m) in taken.iter().enumerate() {
+            b.step(m, &mut applied).unwrap();
+            for k in 0..n {
+                let want = &seen[step][k];
+                let got = (digest(&b, k), b.moves(k).to_vec(), b.status(k), b.winner(k));
+                assert_eq!(&got, want, "round {round}, step {step}, slot {k}: replay");
+            }
+        }
+    }
+    // a snapshot restores into another slot too: a copy by another route
+    let mut c = played(n, 25, 9);
+    c.restore(0, &snaps[3]).unwrap();
+    let d = played(n, 25, 9);
+    same_slot(&c, 0, &d, 3, "snapshot of slot 3 restored into slot 0");
+    assert!(c.restore(n, &snaps[0]).is_err());
+}
+
+#[test]
+fn a_loaded_state_plays_in_step_with_the_game_it_was_exported_from() {
+    let n = 12;
+    let mut a = played(n, 30, 21);
+    let mut b = Batch::new(CATALOG, n, 2).unwrap();
+    for k in 0..n {
+        if let Some(state) = a.export_state(k) {
+            // through text, as a caller stores it
+            let text = serde_json::to_string(&state).unwrap();
+            b.load_state(k, &serde_json::from_str(&text).unwrap())
+                .unwrap();
+        }
+    }
+    let mut rng = Rng(5);
+    let (mut x, mut y) = (vec![Applied::Skipped; n], vec![Applied::Skipped; n]);
+    for step in 0..120 {
+        for k in 0..n {
+            if a.game(k).is_some() {
+                same_slot(&a, k, &b, k, &format!("step {step}, slot {k}"));
+            }
+        }
+        let m = moves(&a, &mut rng);
+        a.step(&m, &mut x).unwrap();
+        b.step(&m, &mut y).unwrap();
+        assert_eq!(x, y, "step {step}: applied");
+    }
+    // a state that is not a game is refused, and leaves the slot as it was
+    let before = b.export_state(0);
+    assert!(b.load_state(0, &serde_json::json!({"game": 1})).is_err());
+    assert_eq!(b.export_state(0), before);
+    assert!(b.load_state(n, &a.export_state(0).unwrap()).is_err());
+}

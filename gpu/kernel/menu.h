@@ -16,14 +16,19 @@
 #include "step.h"
 
 /* distinct rows on every board: the longest lists measured are 1 141 (16 x 16, 2 seats) and 1 151
- * (30 x 30, 4 seats) in 6 000-decision random games; a longer list stops with a capacity
- * code */
+ * (30 x 30, 4 seats) in 6 000-decision random games, but played games on 20 x 20 and 30 x 30
+ * boards go past 2 048 (4 666 rows seen at 30 x 30); a longer list stops with a capacity code.
+ * EF_MAX_ROWS is a list's default capacity; a batch may set another (`cap`), a power of two from
+ * EF_MIN_ROWS to EF_MAX_ROWS_LIMIT. A list is its header (EfMenu), then `cap` rows, then its
+ * hash of 2 * cap entries: at the default capacity, byte for byte the fixed-size list it
+ * replaces. */
 #define EF_MAX_ROWS 2048
-#define EF_ROW_HASH 4096        /* twice the rows, a power of two */
+#define EF_MIN_ROWS 64
+#define EF_MAX_ROWS_LIMIT 16384
 #ifdef __cplusplus
-static_assert(EF_MAX_ROWS <= INT16_MAX, "row indices fit the int16 hash");
+static_assert(EF_MAX_ROWS_LIMIT <= INT16_MAX / 2 + 1, "row indices fit the int16 hash");
 #else
-_Static_assert(EF_MAX_ROWS <= INT16_MAX, "row indices fit the int16 hash");
+_Static_assert(EF_MAX_ROWS_LIMIT <= INT16_MAX / 2 + 1, "row indices fit the int16 hash");
 #endif
 #define EF_MAX_UNLOCKED 256
 #define EF_FLOOD_QUEUE 1000
@@ -37,23 +42,39 @@ enum { EF_K_BUILD = 1, EF_K_ATTACK = 2, EF_K_RECOVER = 3, EF_K_HEAL_OTHERS = 4, 
 
 /* batch Move: kind, source, target, option, opponent, price */
 typedef struct { int32_t f[6]; } EfRow;
-/* seen: open addressing over the rows made so far (their index, -1 free) */
+/* A list's header: the rows made and the capacity (a power of two). The `cap` rows follow it,
+ * then the hash: open addressing over the rows made so far (their index, -1 free), 2 * cap
+ * entries. */
 typedef struct {
-    int32_t len, pad;
-    EfRow rows[EF_MAX_ROWS];
-    int16_t seen[EF_ROW_HASH];
+    int32_t len, cap;
 } EfMenu;
-#ifdef __cplusplus
-static_assert(sizeof(EfMenu) % 8 == 0, "menus are laid end to end in u64 words");
-#else
-_Static_assert(sizeof(EfMenu) % 8 == 0, "menus are laid end to end in u64 words");
-#endif
+#define EF_ROWS(m) ((EfRow *)(void *)((m) + 1))
+#define EF_CROWS(m) ((const EfRow *)(const void *)((m) + 1))
+#define EF_SEEN(m) ((int16_t *)(void *)(EF_ROWS(m) + (m)->cap))
+
+/* the bytes of a list of capacity `cap`, a multiple of 8 (lists are laid end to end in u64
+ * words) */
+EF_FN size_t ef_menu_size(int32_t cap) {
+    return sizeof(EfMenu) + (size_t)cap * sizeof(EfRow) + 2 * (size_t)cap * sizeof(int16_t);
+}
+
+/* whether a list may have capacity `cap` */
+EF_FN int ef_menu_cap_ok(int32_t cap) {
+    return cap >= EF_MIN_ROWS && cap <= EF_MAX_ROWS_LIMIT && (cap & (cap - 1)) == 0;
+}
 
 EF_FN void ef_menu_clear(EfMenu *m) {
     m->len = 0;
-    m->pad = 0;
-    for (int k = 0; k < EF_ROW_HASH; k++) m->seen[k] = -1;
+    int16_t *seen = EF_SEEN(m);
+    for (int32_t k = 0; k < 2 * m->cap; k++) seen[k] = -1;
 }
+
+/* an empty list of capacity `cap` in memory of ef_menu_size(cap) bytes */
+EF_FN void ef_menu_init(EfMenu *m, int32_t cap) {
+    m->cap = cap;
+    ef_menu_clear(m);
+}
+
 
 EF_FN uint32_t ef_row_hash(const EfRow *r) {
     uint32_t h = 0x811c9dc5u;
@@ -84,17 +105,20 @@ EF_FN EfResult ef_row(const EfGame *g, EfMenu *m, int32_t kind, EfXy source, EfX
     r.f[3] = option;
     r.f[4] = opponent;
     r.f[5] = price;
-    uint32_t at = ef_row_hash(&r) & (EF_ROW_HASH - 1);
-    while (m->seen[at] >= 0) {
-        const EfRow *o = &m->rows[m->seen[at]];
+    EfRow *rows = EF_ROWS(m);
+    int16_t *seen = EF_SEEN(m);
+    uint32_t mask = 2u * (uint32_t)m->cap - 1u; /* the hash's size, a power of two, less one */
+    uint32_t at = ef_row_hash(&r) & mask;
+    while (seen[at] >= 0) {
+        const EfRow *o = &rows[seen[at]];
         int same = 1;
         for (int k = 0; k < 5; k++) same &= o->f[k] == r.f[k];
         if (same) return ef_ok();
-        at = (at + 1) & (EF_ROW_HASH - 1);
+        at = (at + 1) & mask;
     }
-    if (m->len >= EF_MAX_ROWS) return ef_err(EF_ERR_ROWS_FULL, 0);
-    m->seen[at] = (int16_t)m->len; /* narrow: len < EF_MAX_ROWS <= INT16_MAX */
-    m->rows[m->len++] = r;
+    if (m->len >= m->cap) return ef_err(EF_ERR_ROWS_FULL, 0);
+    seen[at] = (int16_t)m->len; /* narrow: len < cap <= EF_MAX_ROWS_LIMIT <= INT16_MAX */
+    rows[m->len++] = r;
     return ef_ok();
 }
 #define EF_NO ef_xy(-1, -1)
@@ -666,12 +690,13 @@ EF_FN void ef_sift(EfRow *rows, int root, int n) {
 }
 EF_FN void ef_heap_sort_rows(EfMenu *m) {
     int n = m->len;
-    for (int k = n / 2 - 1; k >= 0; k--) ef_sift(m->rows, k, n);
+    EfRow *rows = EF_ROWS(m);
+    for (int k = n / 2 - 1; k >= 0; k--) ef_sift(rows, k, n);
     for (int end = n - 1; end > 0; end--) {
-        EfRow x = m->rows[0];
-        m->rows[0] = m->rows[end];
-        m->rows[end] = x;
-        ef_sift(m->rows, 0, end);
+        EfRow x = rows[0];
+        rows[0] = rows[end];
+        rows[end] = x;
+        ef_sift(rows, 0, end);
     }
 }
 
@@ -683,10 +708,11 @@ EF_FN void ef_heap_sort_rows(EfMenu *m) {
 EF_FN void ef_sort_rows(EfMenu *m) {
     int32_t n = m->len;
     if (n < 2) return;
+    EfRow *rows = EF_ROWS(m);
     int32_t at[EF_SORT_KINDS + 1], next[EF_SORT_KINDS];
     for (int k = 0; k <= EF_SORT_KINDS; k++) at[k] = 0;
     for (int32_t r = 0; r < n; r++) {
-        int32_t kind = m->rows[r].f[0];
+        int32_t kind = rows[r].f[0];
         if (kind < 0 || kind >= EF_SORT_KINDS) {
             ef_heap_sort_rows(m);
             return;
@@ -697,27 +723,27 @@ EF_FN void ef_sort_rows(EfMenu *m) {
         at[k + 1] += at[k];
         next[k] = at[k];
     }
-    int16_t *to = m->seen; /* n <= EF_MAX_ROWS < EF_ROW_HASH */
-    for (int32_t r = 0; r < n; r++) to[r] = (int16_t)next[m->rows[r].f[0]]++; /* narrow: < EF_MAX_ROWS */
+    int16_t *to = EF_SEEN(m); /* n <= cap < 2 * cap, the hash's size */
+    for (int32_t r = 0; r < n; r++) to[r] = (int16_t)next[rows[r].f[0]]++; /* narrow: < cap <= EF_MAX_ROWS_LIMIT */
     /* each row to its place: a swap settles the row at d, and position r takes d's row */
     for (int32_t r = 0; r < n; r++)
         while (to[r] != r) {
             int16_t d = to[r];
-            EfRow x = m->rows[d];
-            m->rows[d] = m->rows[r];
-            m->rows[r] = x;
+            EfRow x = rows[d];
+            rows[d] = rows[r];
+            rows[r] = x;
             to[r] = to[d];
             to[d] = d;
         }
     for (int k = 0; k < EF_SORT_KINDS; k++)
         for (int32_t r = at[k] + 1; r < at[k + 1]; r++) {
-            EfRow x = m->rows[r];
+            EfRow x = rows[r];
             int32_t j = r - 1;
-            while (j >= at[k] && ef_row_before(&x, &m->rows[j])) {
-                m->rows[j + 1] = m->rows[j];
+            while (j >= at[k] && ef_row_before(&x, &rows[j])) {
+                rows[j + 1] = rows[j];
                 j--;
             }
-            m->rows[j + 1] = x;
+            rows[j + 1] = x;
         }
 }
 
@@ -777,7 +803,7 @@ EF_BIG EfResult ef_menu(const EfGame *g, const EfTables *t, EfMenuWork *w, EfMen
 EF_BIG EfResult ef_menu_previews(const EfGame *g, const EfTables *t, const EfMenu *m, int16_t (*out)[4]) {
     int32_t mover = g->players[g->current_player_index].id;
     for (int32_t k = 0; k < m->len; k++) {
-        const EfRow *r = &m->rows[k];
+        const EfRow *r = &EF_CROWS(m)[k];
         for (int f = 0; f < 4; f++) out[k][f] = 0;
         if (r->f[0] != EF_K_ATTACK) continue;
         const EfTile *tile = &ef_ctiles(g)[r->f[1]];

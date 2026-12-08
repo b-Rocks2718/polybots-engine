@@ -10,7 +10,13 @@
 //! larger than the device block (units, actions, legal rows) stops with a device reason where
 //! the CPU batch plays on. `game` rebuilds the state from the block with the city names and
 //! viewer memory of the game's start (the block holds neither), which it starts again from
-//! the slot's configuration: a slot keeps its configuration, not its starting game.
+//! the slot's configuration: a slot keeps its configuration, not its starting game (or, for a
+//! game put in with `load_game`, that game).
+//!
+//! Search: `copy_slots` and `clone_slot` copy whole slots on the device (block, list, views,
+//! status and every exported output) in two launches whatever their number; `snapshot` packs
+//! slots into device memory and `restore` writes them back, so a search branches and rewinds
+//! with no game data crossing to the host.
 
 use crate::device::{DeviceBatch, Outputs};
 use crate::menu::Row;
@@ -31,22 +37,62 @@ const THREADS: usize = 32;
 /// batch.
 const RESET_ROUND: usize = 4096;
 
-#[derive(Default)]
+/// Where a slot's game came from, while the device holds it.
+#[derive(Clone)]
+enum Origin {
+    /// started from this configuration
+    Config(Config),
+    /// put in as it is (`load_game`)
+    Game(Arc<Game>),
+}
+
+#[derive(Clone, Default)]
 struct Slot {
     status: Status,
     reason: String,
     winner: i32,
     moves: Vec<Row>,
-    /// the configuration the slot's game started from, while the device holds the game
-    config: Option<Config>,
+    /// where the slot's game came from, while the device holds the game
+    config: Option<Origin>,
     /// the board's tile count
     tiles: usize,
     /// the game as it started, for `game`'s parts the block does not hold; started again from
-    /// `config` on the first `game` call
-    start: Option<Game>,
+    /// the configuration on the first `game` call
+    start: Option<Arc<Game>>,
 }
 
+/// Slots saved by `GpuBatch::snapshot`, in device memory: written back by `restore`, into the
+/// same batch only.
+pub struct GpuSnapshot {
+    batch: u64,
+    /// the host's copies of the slots were stale (taken after device steps, before `sync`)
+    stale: bool,
+    slots: Vec<Slot>,
+    buffer: crate::device::Buffer,
+}
+
+impl GpuSnapshot {
+    /// The number of slots saved.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// The status of saved slot `k`.
+    pub fn status(&self, k: usize) -> Status {
+        self.slots[k].status
+    }
+}
+
+/// Every batch's own number, which its snapshots carry.
+static BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct GpuBatch {
+    /// this batch's number (`BATCHES`)
+    id: u64,
     rules: Arc<Rules>,
     /// games queued ahead (`queue`), made on first use
     bank: Option<Bank>,
@@ -107,6 +153,29 @@ impl GpuBatch {
         max_side: usize,
         outputs: Outputs,
     ) -> Result<GpuBatch, String> {
+        GpuBatch::with_rows(
+            catalog_json,
+            games,
+            workers,
+            max_side,
+            outputs,
+            crate::menu::DEFAULT_ROWS,
+        )
+    }
+
+    /// As `with_outputs`, with room for `max_rows` legal rows per slot (a power of two from
+    /// `menu::MIN_ROWS` to `menu::MAX_ROWS_LIMIT`; `menu::DEFAULT_ROWS` otherwise): a game
+    /// whose list outgrows it stops (failed, "the device legal list is full"). A slot's list takes `menu::menu_size(max_rows)`
+    /// bytes of device memory, and its previews 8 bytes a row; at the default the layout is
+    /// the one every batch had before the capacity could be set.
+    pub fn with_rows(
+        catalog_json: &str,
+        games: usize,
+        workers: usize,
+        max_side: usize,
+        outputs: Outputs,
+        max_rows: usize,
+    ) -> Result<GpuBatch, String> {
         if !(1..=device::MAX_SIDE).contains(&max_side) {
             return Err(format!(
                 "the gpu backend holds boards up to {0} x {0}",
@@ -115,15 +184,17 @@ impl GpuBatch {
         }
         let tables = Tables::compile(catalog_json)?;
         let flat = DeviceTables::new(&tables)?;
-        let device = DeviceBatch::with_outputs(
+        let device = DeviceBatch::with_rows(
             games,
             device::default_caps(max_side * max_side),
             tables.techs.len(),
             outputs,
+            max_rows,
             &flat,
         )?;
         let caps = device.caps();
         Ok(GpuBatch {
+            id: BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             rules: Arc::new(Rules {
                 catalog: catalog_json.to_owned(),
                 tables,
@@ -378,7 +449,7 @@ impl GpuBatch {
             match &s.outcome {
                 Ok(tiles) => {
                     self.mixed_boards |= *tiles != self.rules.caps.0 as usize;
-                    slot.config = Some(s.config.clone());
+                    slot.config = Some(Origin::Config(s.config.clone()));
                     slot.tiles = *tiles;
                     index[k] = -2;
                 }
@@ -633,21 +704,167 @@ impl GpuBatch {
         Ok(self.views.other.as_ref().unwrap()[slot].as_ref())
     }
 
-    /// The game in a slot, rebuilt from its block (for tests that compare states).
+    /// The game in a slot, rebuilt from its block (for tests that compare states, and
+    /// `export_state`). City names and viewer memory are those of the game's start.
     pub fn game(&mut self, slot: usize) -> Result<Option<Game>, String> {
         self.usable()?;
-        let s = &mut self.slots[slot];
-        let Some(config) = s.config.as_ref() else {
+        let s = self.slots.get_mut(slot).ok_or("slot out of range")?;
+        let Some(origin) = s.config.as_ref() else {
             return Ok(None);
         };
         if s.start.is_none() {
-            s.start = Some(reset::reset(
-                config,
-                &self.rules.catalog,
-                &self.rules.tables,
-            )?);
+            s.start = Some(match origin {
+                Origin::Config(config) => Arc::new(reset::reset(
+                    config,
+                    &self.rules.catalog,
+                    &self.rules.tables,
+                )?),
+                Origin::Game(g) => g.clone(),
+            });
         }
         let block = self.device.download(slot)?;
         device::from_device(&block, s.start.as_ref().unwrap()).map(Some)
+    }
+
+    /// The state of the game in `slot` as JSON (`Game::export` of `game`), which `load_state`
+    /// takes back; None when the slot holds no game.
+    pub fn export_state(&mut self, slot: usize) -> Result<Option<serde_json::Value>, String> {
+        Ok(self.game(slot)?.map(|g| g.export()))
+    }
+
+    /// Put `game` into `slot`, replacing what was there, as `Batch::load_game`: uploaded as a
+    /// block and run once on the device, so the slot's status, list and view are ready (and
+    /// equal to the CPU batch's for the same game). A game that does not fit the batch's blocks
+    /// refuses the slot; a game made for other rules is refused with an error.
+    pub fn load_game(&mut self, slot: usize, game: Game) -> Result<(), String> {
+        self.sync()?;
+        if slot >= self.slots.len() {
+            return Err("slot out of range".into());
+        }
+        if let Some(sha) = game.rules_sha256() {
+            let engine_fast::tables::Source::Own { sha256, .. } = self.rules.tables.source();
+            if sha != sha256 {
+                return Err("the state names other rules than the batch's".into());
+            }
+        }
+        let mut index = vec![SKIP; self.slots.len()];
+        let block = device::to_device_with(&game, self.rules.caps.0, self.rules.caps.1);
+        let s = &mut self.slots[slot];
+        s.moves.clear();
+        s.winner = 0;
+        s.reason.clear();
+        s.start = None;
+        match block {
+            Ok(block) => {
+                let tiles = game.tiles.len();
+                self.mixed_boards |= tiles != self.rules.caps.0 as usize;
+                s.config = Some(Origin::Game(Arc::new(game)));
+                s.tiles = tiles;
+                index[slot] = -2;
+                let r = self.device.upload_words(&[slot], block.words());
+                self.broke_on(r)?;
+            }
+            Err(reason) => {
+                // the device stops the slot too: it exports nothing of the game it held
+                index[slot] = -3;
+                s.status = Status::Refused;
+                s.reason = reason;
+                s.config = None;
+            }
+        }
+        let r = self.run(&index);
+        self.broke_on(r)
+    }
+
+    /// `load_game` of a state exported as JSON (`export_state`, `Game::export`).
+    pub fn load_state(&mut self, slot: usize, state: &serde_json::Value) -> Result<(), String> {
+        if slot >= self.slots.len() {
+            return Err("slot out of range".into());
+        }
+        let game = Game::import(state)?;
+        self.load_game(slot, game)
+    }
+
+    /// Copy slots on the device, as `Batch::copy_slots`: for each `(dst, src)`, slot `dst`
+    /// becomes slot `src` as it stood before the call (block, legal list, views, status and
+    /// every exported output), so both play on identically. Destinations distinct; a source may
+    /// be copied to many slots and a destination may also be a source. Only the slot lists
+    /// cross to the device: two launches whatever the number of copies.
+    pub fn copy_slots(&mut self, pairs: &[(usize, usize)]) -> Result<(), String> {
+        self.usable()?;
+        let n = self.slots.len();
+        let mut sources: Vec<usize> = Vec::new();
+        let mut at = vec![usize::MAX; n];
+        let (mut dst, mut which) = (Vec::with_capacity(pairs.len()), Vec::new());
+        for &(d, src) in pairs {
+            if d >= n || src >= n {
+                return Err("slot out of range".into());
+            }
+            if at[src] == usize::MAX {
+                at[src] = sources.len();
+                sources.push(src);
+            }
+            dst.push(d);
+            which.push(at[src]);
+        }
+        self.device.copy_slots(&sources, &dst, &which)?;
+        // the host's copies of the slots follow: current, or stale with the device's
+        let copies: Vec<Slot> = pairs.iter().map(|&(_, src)| self.slots[src].clone()).collect();
+        for (&(d, _), copy) in pairs.iter().zip(copies) {
+            self.slots[d] = copy;
+        }
+        self.views = HostViews::default();
+        Ok(())
+    }
+
+    /// Copy slot `src` into every slot of `dst` (`copy_slots` with one source): one root
+    /// fanned out to a search's slots in one call.
+    pub fn clone_slot(&mut self, src: usize, dst: &[usize]) -> Result<(), String> {
+        let pairs: Vec<(usize, usize)> = dst.iter().map(|&d| (d, src)).collect();
+        self.copy_slots(&pairs)
+    }
+
+    /// Save `slots` (repeats allowed) in device memory, for `restore`: one launch, and only
+    /// the slot list crosses to the device.
+    pub fn snapshot(&mut self, slots: &[usize]) -> Result<GpuSnapshot, String> {
+        self.usable()?;
+        let bytes = self.device.slot_bytes() * slots.len().max(1) as u64;
+        let buffer = crate::device::Buffer::new(bytes)?;
+        self.device.save_slots(slots, &buffer)?;
+        Ok(GpuSnapshot {
+            batch: self.id,
+            stale: self.stale,
+            slots: slots.iter().map(|&k| self.slots[k].clone()).collect(),
+            buffer,
+        })
+    }
+
+    /// Write saved slot `which[k]` of `snap` into slot `slots[k]`, for each k (the slots
+    /// distinct): each is then exactly as it was saved. The snapshot is kept, so it can be
+    /// restored again; it must come from this batch.
+    pub fn restore(
+        &mut self,
+        snap: &GpuSnapshot,
+        slots: &[usize],
+        which: &[usize],
+    ) -> Result<(), String> {
+        self.usable()?;
+        if snap.batch != self.id {
+            return Err("a snapshot of another batch".into());
+        }
+        self.device
+            .restore_slots(slots, which, snap.slots.len(), &snap.buffer)?;
+        for (&k, &w) in slots.iter().zip(which) {
+            self.slots[k] = snap.slots[w].clone();
+        }
+        // host copies saved stale are read again from the device on the next host call
+        self.stale |= snap.stale;
+        self.views = HostViews::default();
+        Ok(())
+    }
+
+    /// Every slot's legal-list capacity.
+    pub fn max_rows(&self) -> usize {
+        self.device.max_rows()
     }
 }

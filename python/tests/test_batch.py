@@ -3,12 +3,11 @@
 They check the package's own surface: shapes and types, the rules for moves by index, a
 slot stopping alone, and that results do not depend on the number of workers. The batch
 crate's tests check the batch against the single-game path. They play on the rules the
-package carries, and also on the game's asset where ENGINE_FAST_RULES names one.
+package carries. test_search.py checks the search calls (copies, snapshots, loaded states).
 """
 
 import hashlib
 import os
-import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,8 +20,6 @@ RESIGN = 35
 HERE = Path(__file__).resolve().parent
 # the rules the package carries, as a file
 BUNDLED = HERE.parent.parent / "rules" / "rules-124.json"
-# the game's own rule asset, where a copy is at hand
-ASSET = os.environ.get("ENGINE_FAST_RULES")
 
 
 def choose(offsets, moves, status, rng):
@@ -58,8 +55,8 @@ def assert_same(test, one, other):
 
 
 class RulesTest(unittest.TestCase):
-    """The rules the package carries, a rule file named by path or by ENGINE_FAST_RULES, and
-    the game's own asset play the same games; other files are refused."""
+    """The rules the package carries and a rule file named by path or by ENGINE_FAST_RULES
+    play the same games; other files (the game's own asset among them) are refused."""
 
     def setUp(self):
         self.saved = os.environ.pop("ENGINE_FAST_RULES", None)
@@ -72,8 +69,7 @@ class RulesTest(unittest.TestCase):
     def test_named_rule_files_play_as_the_bundled_rules(self):
         bundled = play(1, 60, tribes=(7, 3, 12))
         self.assertEqual(engine_fast.Batch(games=1).rules_sha256, engine_fast.RULES_SHA256)
-        named = [BUNDLED] + ([ASSET] if ASSET and Path(ASSET).is_file() else [])
-        for path in named:
+        for path in [BUNDLED]:
             sha256 = hashlib.sha256(Path(path).read_bytes()).hexdigest()
             assert_same(self, bundled, play(1, 60, tribes=(7, 3, 12), rules=str(path)))
             self.assertEqual(engine_fast.Batch(games=1, rules=str(path)).rules_sha256, sha256)
@@ -89,7 +85,7 @@ class RulesTest(unittest.TestCase):
             own = Path(folder) / "own.json"
             own.write_text(BUNDLED.read_text(encoding="utf-8").replace('"cost"', '"price"', 1),
                            encoding="utf-8")
-            for path, reason in ((asset_like, "neither"), (own, "price"),
+            for path, reason in ((asset_like, "not a rule file"), (own, "price"),
                                  (Path(folder) / "missing.json", "missing")):
                 with self.assertRaises(ValueError) as e:
                     engine_fast.Batch(games=1, rules=str(path))
@@ -446,54 +442,6 @@ class TableTest(unittest.TestCase):
             for a, b in zip(by_index.views(), by_slot.views()):
                 self.assertTrue((a == b).all())
             self.assertTrue((by_slot.moves()[1] == by_index.moves()[1]).all())
-
-
-class Load(unittest.TestCase):
-    """A multiplayer state in a slot: the engine's stored state (a seeded two-seat game, 11 by
-    11, placeholder account ids), with the rules version the backend puts in front."""
-
-    VERSION = struct.pack("<i", 124)
-    ACCOUNTS = {1: "01010101-0101-0101-0101-010101010101", 2: "02020202020202020202020202020202"}
-
-    def setUp(self):
-        stored = Path(__file__).resolve().parents[2] / "tests" / "data" / "state.hex"
-        self.state = self.VERSION + bytes.fromhex(stored.read_text())
-
-    def test_the_slot_plays_for_the_account_to_move_only(self):
-        batch = engine_fast.Batch(games=1, size=11)
-        statuses = []
-        for seat, account in self.ACCOUNTS.items():
-            self.assertEqual(batch.load(0, self.state, account), (seat, 235))
-            statuses.append(int(batch.status()[0]))
-            offsets, moves = batch.moves()
-            if statuses[-1] == 1:
-                self.assertGreater(len(moves), 1)
-                for index in range(len(moves)):
-                    command = batch.command(0, index)
-                    self.assertEqual(command[:4], self.VERSION)
-                    self.assertEqual((command[4], command[6]), (moves[index, 0], seat))
-                with self.assertRaises(ValueError):
-                    batch.command(0, len(moves))
-            else:
-                self.assertEqual(len(moves), 0)
-                with self.assertRaises(ValueError):
-                    batch.command(0, 0)
-        self.assertEqual(sorted(statuses), [0, 1])
-
-    def test_what_is_refused(self):
-        batch = engine_fast.Batch(games=1, size=11)
-        refused = [
-            (struct.pack("<i", 123) + self.state[4:], self.ACCOUNTS[1]),  # another version in front
-            (self.state[:200], self.ACCOUNTS[1]),  # not a whole state
-            (self.state, "09090909-0909-0909-0909-090909090909"),  # an account with no seat
-            (self.state, "not an account id"),
-        ]
-        for state, account in refused:
-            with self.assertRaises(ValueError):
-                batch.load(0, state, account)
-        with self.assertRaises(ValueError):  # a batch of another board size
-            engine_fast.Batch(games=1, size=14).load(0, self.state, self.ACCOUNTS[1])
-        self.assertEqual(int(batch.status()[0]), 0)
 
 
 if __name__ == "__main__":

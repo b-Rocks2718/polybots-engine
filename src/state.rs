@@ -647,6 +647,12 @@ impl Game {
             .unwrap_or(0) as i32
     }
 
+    /// The SHA-256 of the rule file the state names (`game.rules.sha256`, written by `reset`
+    /// for rules in the engine's format), if it names one.
+    pub fn rules_sha256(&self) -> Option<&str> {
+        self.fixed.rest["game"]["rules"]["sha256"].as_str()
+    }
+
     /// The continents map generation recorded (board.continents, carried untyped).
     pub fn continents(&self) -> &Value {
         &self.fixed.rest["game"]["state"]["board"]["continents"]

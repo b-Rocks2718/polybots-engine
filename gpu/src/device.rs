@@ -13,11 +13,30 @@ extern "C" {
         games: i32,
         tile_cap: i32,
         unit_cap: i32,
+        max_rows: i32,
         techs: i32,
         outputs: i32,
         error: *mut i32,
     ) -> *mut c_void;
     fn ef_cuda_exports(device: *mut c_void, x: *mut Exports) -> i32;
+    fn ef_cuda_slot_bytes(device: *mut c_void) -> u64;
+    fn ef_cuda_save_slots(device: *mut c_void, count: i32, slots: *const i32, to: u64) -> i32;
+    fn ef_cuda_restore_slots(
+        device: *mut c_void,
+        count: i32,
+        slots: *const i32,
+        which: *const i32,
+        saved: i32,
+        from: u64,
+    ) -> i32;
+    fn ef_cuda_copy_slots(
+        device: *mut c_void,
+        nsources: i32,
+        sources: *const i32,
+        count: i32,
+        dst: *const i32,
+        which: *const i32,
+    ) -> i32;
     fn ef_cuda_on_device(ptr: u64) -> i32;
     fn ef_cuda_step_device(device: *mut c_void, actions: u64, threads: i32, word: *mut u32) -> i32;
     fn ef_cuda_step_launch(device: *mut c_void, actions: u64, threads: i32) -> i32;
@@ -251,6 +270,8 @@ pub struct DeviceBatch {
     games: usize,
     /// every slot's capacities: tiles, units
     caps: (i32, i32),
+    /// every slot's legal-list capacity (`menu::DEFAULT_ROWS` unless asked otherwise)
+    max_rows: usize,
 }
 
 // SAFETY: the handle is owned by this value alone and every call through it takes `&mut
@@ -280,12 +301,43 @@ impl DeviceBatch {
         outputs: Outputs,
         tables: &DeviceTables,
     ) -> Result<DeviceBatch, String> {
+        DeviceBatch::with_rows(
+            games,
+            caps,
+            techs,
+            outputs,
+            crate::menu::DEFAULT_ROWS,
+            tables,
+        )
+    }
+
+    /// As `with_outputs`, with legal lists of `max_rows` rows (a power of two from
+    /// `menu::MIN_ROWS` to `menu::MAX_ROWS_LIMIT`): a game whose list outgrows it stops. Each
+    /// slot holds `menu::menu_size(max_rows)` bytes of list, and with previews 8 bytes a row.
+    pub fn with_rows(
+        games: usize,
+        caps: (i32, i32),
+        techs: usize,
+        outputs: Outputs,
+        max_rows: usize,
+        tables: &DeviceTables,
+    ) -> Result<DeviceBatch, String> {
+        crate::menu::menu_size(max_rows)?;
         let mut error = 0;
         let games_i = i32::try_from(games).map_err(|_| "too many games")?;
         let techs = i32::try_from(techs).map_err(|_| "too many technologies")?;
         // SAFETY: the C side returns a handle it owns, or null with the error code set.
-        let handle =
-            unsafe { ef_cuda_create(games_i, caps.0, caps.1, techs, outputs.flags(), &mut error) };
+        let handle = unsafe {
+            ef_cuda_create(
+                games_i,
+                caps.0,
+                caps.1,
+                max_rows as i32,
+                techs,
+                outputs.flags(),
+                &mut error,
+            )
+        };
         if handle.is_null() {
             return Err(format!("CUDA error {error}"));
         }
@@ -293,6 +345,7 @@ impl DeviceBatch {
             handle,
             games,
             caps,
+            max_rows,
         };
         // SAFETY: a live handle and a valid tables block.
         check(unsafe { ef_cuda_set_tables(handle, &*tables.block) })?;
@@ -306,6 +359,11 @@ impl DeviceBatch {
     /// Every slot's capacities: tiles, units.
     pub fn caps(&self) -> (i32, i32) {
         self.caps
+    }
+
+    /// Every slot's legal-list capacity.
+    pub fn max_rows(&self) -> usize {
+        self.max_rows
     }
 
     pub fn is_empty(&self) -> bool {
@@ -568,6 +626,114 @@ impl DeviceBatch {
         unsafe { ef_cuda_traffic(self.handle, &mut to_device, &mut to_host) };
         (to_device, to_host)
     }
+}
+
+/// Slot lists as the C side takes them, each slot checked against the batch.
+fn slot_list(slots: &[usize], games: usize) -> Result<Vec<i32>, String> {
+    slots
+        .iter()
+        .map(|&k| {
+            (k < games)
+                .then_some(k as i32)
+                .ok_or_else(|| "slot out of range".to_owned())
+        })
+        .collect()
+}
+
+impl DeviceBatch {
+    /// The bytes one slot takes packed (`save_slots`): its block, list, views, status and every
+    /// exported output.
+    pub fn slot_bytes(&self) -> u64 {
+        // SAFETY: a live handle; no side effects.
+        unsafe { ef_cuda_slot_bytes(self.handle) }
+    }
+
+    /// Pack `slots` (repeats allowed) into `to`, device memory of `slots.len() * slot_bytes()`
+    /// bytes or more: a snapshot that stays on the device.
+    pub fn save_slots(&mut self, slots: &[usize], to: &Buffer) -> Result<(), String> {
+        let list = slot_list(slots, self.games)?;
+        if (to.bytes as u128) < list.len() as u128 * u128::from(self.slot_bytes()) {
+            return Err("a snapshot buffer too small for its slots".into());
+        }
+        let count = i32::try_from(list.len()).map_err(|_| "too many slots")?;
+        // SAFETY: a live handle, `count` slots in range, a device buffer large enough.
+        check(unsafe { ef_cuda_save_slots(self.handle, count, list.as_ptr(), to.ptr) })
+    }
+
+    /// Write packed slot `which[k]` of `from` (`saved` packed slots, from `save_slots`) into
+    /// slot `slots[k]`, for each k; the slots distinct.
+    pub fn restore_slots(
+        &mut self,
+        slots: &[usize],
+        which: &[usize],
+        saved: usize,
+        from: &Buffer,
+    ) -> Result<(), String> {
+        let list = slot_list(slots, self.games)?;
+        if which.len() != list.len() {
+            return Err("one packed slot per slot".into());
+        }
+        distinct(slots, self.games)?;
+        if (from.bytes as u128) < saved as u128 * u128::from(self.slot_bytes()) {
+            return Err("a snapshot buffer smaller than its slots".into());
+        }
+        let which = slot_list(which, saved)?;
+        let count = i32::try_from(list.len()).map_err(|_| "too many slots")?;
+        let saved = i32::try_from(saved).map_err(|_| "too many slots")?;
+        // SAFETY: a live handle, slots in range and distinct, packed slots in range of a
+        // buffer large enough.
+        check(unsafe {
+            ef_cuda_restore_slots(
+                self.handle,
+                count,
+                list.as_ptr(),
+                which.as_ptr(),
+                saved,
+                from.ptr,
+            )
+        })
+    }
+
+    /// Slot `dst[k]` becomes slot `sources[which[k]]` as it stood before the call, for each k;
+    /// the destinations distinct. Two launches, whatever the number of copies.
+    pub fn copy_slots(
+        &mut self,
+        sources: &[usize],
+        dst: &[usize],
+        which: &[usize],
+    ) -> Result<(), String> {
+        let s = slot_list(sources, self.games)?;
+        let d = slot_list(dst, self.games)?;
+        if which.len() != d.len() {
+            return Err("one source per destination".into());
+        }
+        distinct(dst, self.games)?;
+        let w = slot_list(which, sources.len())?;
+        let n = |v: &[i32]| i32::try_from(v.len()).map_err(|_| "too many slots".to_owned());
+        // SAFETY: a live handle; every slot in range, destinations distinct, every `which` in
+        // range of the sources.
+        check(unsafe {
+            ef_cuda_copy_slots(
+                self.handle,
+                n(&s)?,
+                s.as_ptr(),
+                n(&d)?,
+                d.as_ptr(),
+                w.as_ptr(),
+            )
+        })
+    }
+}
+
+/// Refuses a slot named twice.
+fn distinct(slots: &[usize], games: usize) -> Result<(), String> {
+    let mut seen = vec![false; games];
+    for &k in slots {
+        if std::mem::replace(&mut seen[k], true) {
+            return Err(format!("slot {k} named twice"));
+        }
+    }
+    Ok(())
 }
 
 impl Drop for DeviceBatch {

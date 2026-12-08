@@ -3,6 +3,7 @@
 //! owned by the caller, except the GPU's `device_arrays`, which are device memory.
 
 use ::engine_fast::reset::Config;
+use ::engine_fast::state::Game;
 use ::engine_fast::view::{View, TILE_PLANES};
 use batch::outputs::{Plane, OUTPUTS, PLAYER_FIELDS, PROGRESSION_LEN, SCALAR_FIELDS, VIEW_SEATS};
 use engine_fast_batch as batch;
@@ -10,29 +11,24 @@ use numpy::ndarray::{Array1, Array2, Array3, Axis};
 use numpy::{AllowTypeChange, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayLike1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
 use sha2::Digest;
 use std::borrow::Cow;
 
 /// The rules the package carries: rules version 124 in the engine's own format.
 const RULES: &str = include_str!("../../rules/rules-124.json");
-/// The SHA-256 of the game's own rule asset of rules version 124 (game build 2.18.0.16751),
-/// which `rules=` or `ENGINE_FAST_RULES` may name instead.
-const ASSET_SHA256: &str = "c6806c77963b5377bdbc2570bf0a3abece622e4e148883754dd190b02f890086";
 
 #[cfg(feature = "cuda")]
 mod device;
 
-/// The rules version a loaded state and a written command carry in front.
-const RULES_VERSION: u32 = 124;
+/// The room for legal moves per slot on the gpu backend unless `max_moves` says otherwise.
+const DEFAULT_MOVES: usize = 2048;
 
 fn refuse(e: String) -> PyErr {
     PyValueError::new_err(e)
 }
 
 /// The rule text: the file at `path`, else the file `ENGINE_FAST_RULES` names, else the rules
-/// the package carries. A file in the engine's own format is taken as it is; the game's asset
-/// only when it is rules version 124's.
+/// the package carries. Only a file in the engine's own format is taken.
 fn rules(path: Option<String>) -> PyResult<Cow<'static, str>> {
     let named = || {
         std::env::var("ENGINE_FAST_RULES")
@@ -46,9 +42,9 @@ fn rules(path: Option<String>) -> PyResult<Cow<'static, str>> {
     let own = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
         .map_err(|e| refuse(format!("{path}: {e}")))?
         .contains_key("format");
-    if !own && sha256(&text) != ASSET_SHA256 {
+    if !own {
         return Err(refuse(format!(
-            "{path} is neither rules in the engine's format nor the game's rules version 124"
+            "{path} is not a rule file in the engine's format"
         )));
     }
     Ok(Cow::Owned(text))
@@ -156,15 +152,78 @@ impl Inner {
     fn progression(&mut self, slot: usize) -> Result<Option<Vec<i32>>, String> {
         each!(self, b => b.progression(slot))
     }
+    fn copy_slots(&mut self, pairs: &[(usize, usize)]) -> Result<(), String> {
+        each!(self, b => b.copy_slots(pairs))
+    }
+    fn load_game(&mut self, slot: usize, game: Game) -> Result<(), String> {
+        each!(self, b => b.load_game(slot, game))
+    }
+    fn export_state(&mut self, slot: usize) -> Result<Option<serde_json::Value>, String> {
+        match self {
+            Inner::Cpu(b) => Ok(b.export_state(slot)),
+            #[cfg(feature = "cuda")]
+            Inner::Gpu(b) => b.export_state(slot),
+        }
+    }
+}
+
+/// Slots saved by `Batch.snapshot`, in host memory (cpu backend) or device memory (gpu
+/// backend); `Batch.restore` writes them back into the batch they came from.
+#[pyclass(module = "engine_fast")]
+struct Snapshot {
+    /// the `Batch` it came from (`Batch::id`)
+    batch: u64,
+    /// the slots saved, in order
+    slots: Vec<usize>,
+    inner: SnapInner,
+}
+
+#[allow(clippy::large_enum_variant)] // one per Python snapshot
+enum SnapInner {
+    Cpu(Vec<batch::Snapshot>),
+    #[cfg(feature = "cuda")]
+    Gpu(engine_fast_gpu::batch::GpuSnapshot),
+}
+
+#[pymethods]
+impl Snapshot {
+    /// The number of slots saved.
+    fn __len__(&self) -> usize {
+        match &self.inner {
+            SnapInner::Cpu(v) => v.len(),
+            #[cfg(feature = "cuda")]
+            SnapInner::Gpu(g) => g.len(),
+        }
+    }
+}
+
+/// Every Python batch's own number, which its snapshots carry.
+static BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Slot numbers from an integer array, each below `games`.
+fn slot_list(a: &PyArrayLike1<i64, AllowTypeChange>, games: usize) -> PyResult<Vec<usize>> {
+    a.as_array()
+        .iter()
+        .map(|&k| {
+            usize::try_from(k)
+                .ok()
+                .filter(|&k| k < games)
+                .ok_or_else(|| refuse(format!("slot {k} out of range")))
+        })
+        .collect()
 }
 
 /// `games` slots of one board size (side 11 to 30, or 8 for nano), played on `workers` threads (default:
 /// one, the caller's own). `backend` "cpu" (the default) or, in a package built with the `cuda`
 /// feature, "gpu": the same interface with the games kept on GPU 0. `rules` is the path of a rule
-/// file, in the engine's format or the game's asset (default: the `ENGINE_FAST_RULES` environment
-/// variable, else the rules the package carries).
+/// file in the engine's format (default: the `ENGINE_FAST_RULES` environment variable, else the
+/// rules the package carries). `max_moves` (gpu backend) is the room for legal moves per slot, a
+/// power of two from 64 to 16384 (default 2048; a game whose list outgrows it stops, failed);
+/// the cpu backend has no such limit and only checks the value.
 #[pyclass]
 struct Batch {
+    /// this batch's number (`BATCHES`), which its snapshots carry
+    id: u64,
     inner: Inner,
     size: i32,
     /// the optional outputs asked for when the batch was made, from `OUTPUTS`
@@ -279,7 +338,8 @@ impl Batch {
 #[pymethods]
 impl Batch {
     #[new]
-    #[pyo3(signature = (games, size=11, workers=1, backend="cpu", outputs=Vec::new(), rules=None))]
+    #[pyo3(signature = (games, size=11, workers=1, backend="cpu", outputs=Vec::new(), rules=None, max_moves=None))]
+    #[allow(clippy::too_many_arguments)] // Python's keyword arguments
     fn new(
         games: usize,
         size: i32,
@@ -287,7 +347,14 @@ impl Batch {
         backend: &str,
         outputs: Vec<String>,
         rules: Option<String>,
+        max_moves: Option<usize>,
     ) -> PyResult<Self> {
+        let max_moves = max_moves.unwrap_or(DEFAULT_MOVES);
+        if !(64..=16384).contains(&max_moves) || !max_moves.is_power_of_two() {
+            return Err(refuse(format!(
+                "max_moves is a power of two from 64 to 16384, not {max_moves}"
+            )));
+        }
         if !::engine_fast::reset::side_admitted(size) {
             return Err(refuse("board side is neither 11 to 30 nor nano (8)".into()));
         }
@@ -303,12 +370,13 @@ impl Batch {
             "cpu" => Inner::Cpu(batch::Batch::new(&rules, games, workers).map_err(refuse)?),
             #[cfg(feature = "cuda")]
             "gpu" => Inner::Gpu(Box::new(
-                engine_fast_gpu::batch::GpuBatch::with_outputs(
+                engine_fast_gpu::batch::GpuBatch::with_rows(
                     &rules,
                     games,
                     workers,
                     size as usize,
                     engine_fast_gpu::device::Outputs::named(&wanted).map_err(refuse)?,
+                    max_moves,
                 )
                 .map_err(refuse)?,
             )),
@@ -317,6 +385,7 @@ impl Batch {
             _ => return Err(refuse("backend \"cpu\" or \"gpu\"".into())),
         };
         Ok(Batch {
+            id: BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             inner,
             size,
             outputs: wanted,
@@ -686,43 +755,167 @@ impl Batch {
         Ok(Array1::from_iter(applied.iter().map(|&a| a as u8)).into_pyarray(py))
     }
 
-    /// Put a multiplayer game's state in `slot`, for the player whose account id is `account`
-    /// (its usual text, dashed or not). `state` is the backend's bytes: the rules version, then
-    /// the serialized game. The slot plays (status 1) only while that player is to move, with
-    /// that player's view and legal moves; while another player is to move it is empty. Returns
-    /// the player's id and the index the next command is sent with. cpu backend only.
-    fn load(&mut self, slot: usize, state: &[u8], account: &str) -> PyResult<(i32, usize)> {
-        let size = self.size;
-        let b = self.cpu_mut("load")?;
-        // a real state is some tens of kilobytes
-        if state.len() > 4 << 20 {
-            return Err(refuse("the state is over 4 MiB".into()));
+    /// The room for legal moves per slot on the gpu backend (`max_moves`); None on the cpu
+    /// backend, which has no limit.
+    #[getter]
+    fn max_moves(&self) -> Option<usize> {
+        match &self.inner {
+            Inner::Cpu(_) => None,
+            #[cfg(feature = "cuda")]
+            Inner::Gpu(b) => Some(b.max_rows()),
         }
-        let wire = (state.get(4..))
-            .filter(|_| state[..4] == RULES_VERSION.to_le_bytes())
-            .ok_or_else(|| refuse(format!("the state is not of rules version {RULES_VERSION}")))?;
-        let account = engine_fast::wire::account(account.as_bytes()).map_err(refuse)?;
-        let loaded = b.load(slot, wire, account).map_err(refuse)?;
-        if loaded.width != size {
-            b.clear(slot);
-            return Err(refuse(format!("the game's board is not {size} by {size}")));
-        }
-        Ok((loaded.seat, loaded.commands))
     }
 
-    /// The legal move `index` of a loaded slot as the command to send: the rules version, then
-    /// the serialized command. cpu backend only.
-    fn command<'py>(
-        &self,
-        py: Python<'py>,
-        slot: usize,
-        index: usize,
-    ) -> PyResult<Bound<'py, PyBytes>> {
-        let command = self.cpu("command")?.command(slot, index).map_err(refuse)?;
-        Ok(PyBytes::new(
-            py,
-            &[&RULES_VERSION.to_le_bytes()[..], &command].concat(),
-        ))
+    /// Copy slots within the batch: slot `dst[k]` becomes slot `src[k]` as it stood before the
+    /// call (its game, status, legal moves, view and every output), for each k, so both then
+    /// play on identically and independently. The destinations are distinct; a source may be
+    /// copied to many slots, and a destination may also be a source. On the gpu backend the
+    /// copies run on the device in two launches whatever their number: only the slot numbers
+    /// cross from the host.
+    fn copy_slots(
+        &mut self,
+        py: Python<'_>,
+        dst: PyArrayLike1<i64, AllowTypeChange>,
+        src: PyArrayLike1<i64, AllowTypeChange>,
+    ) -> PyResult<()> {
+        let n = self.inner.len();
+        let (dst, src) = (slot_list(&dst, n)?, slot_list(&src, n)?);
+        if dst.len() != src.len() {
+            return Err(refuse("one source per destination".into()));
+        }
+        let pairs: Vec<(usize, usize)> = dst.into_iter().zip(src).collect();
+        let inner = &mut self.inner;
+        py.allow_threads(|| inner.copy_slots(&pairs)).map_err(refuse)
+    }
+
+    /// Copy slot `src` into every slot of `dst` (`copy_slots` with one source): one root game
+    /// fanned out to a search's slots in one call.
+    fn clone_slot(
+        &mut self,
+        py: Python<'_>,
+        src: usize,
+        dst: PyArrayLike1<i64, AllowTypeChange>,
+    ) -> PyResult<()> {
+        let n = self.inner.len();
+        if src >= n {
+            return Err(refuse(format!("slot {src} out of range")));
+        }
+        let pairs: Vec<(usize, usize)> = slot_list(&dst, n)?.into_iter().map(|d| (d, src)).collect();
+        let inner = &mut self.inner;
+        py.allow_threads(|| inner.copy_slots(&pairs)).map_err(refuse)
+    }
+
+    /// Save `slots` (repeats allowed) as they stand: their games, statuses, legal moves, views
+    /// and outputs, in host memory (cpu backend) or device memory (gpu backend, no game data
+    /// crossing to the host). `restore` writes them back.
+    fn snapshot(&mut self, slots: PyArrayLike1<i64, AllowTypeChange>) -> PyResult<Snapshot> {
+        let slots = slot_list(&slots, self.inner.len())?;
+        let inner = match &mut self.inner {
+            Inner::Cpu(b) => SnapInner::Cpu(
+                slots
+                    .iter()
+                    .map(|&k| b.snapshot(k))
+                    .collect::<Result<_, _>>()
+                    .map_err(refuse)?,
+            ),
+            #[cfg(feature = "cuda")]
+            Inner::Gpu(b) => SnapInner::Gpu(b.snapshot(&slots).map_err(refuse)?),
+        };
+        Ok(Snapshot {
+            batch: self.id,
+            slots,
+            inner,
+        })
+    }
+
+    /// Write saved slot `which[k]` of `snapshot` into slot `slots[k]`, for each k: each is then
+    /// exactly as it was saved, and plays on as it would have. By default `slots` are the
+    /// slots saved and `which` is 0, 1, ...; `which` may repeat (one saved slot restored into
+    /// many), `slots` may not. The snapshot is kept, so it can be restored again. Only into the
+    /// batch it came from.
+    #[pyo3(signature = (snapshot, slots=None, which=None))]
+    fn restore(
+        &mut self,
+        py: Python<'_>,
+        snapshot: PyRef<'_, Snapshot>,
+        slots: Option<PyArrayLike1<i64, AllowTypeChange>>,
+        which: Option<PyArrayLike1<i64, AllowTypeChange>>,
+    ) -> PyResult<()> {
+        if snapshot.batch != self.id {
+            return Err(refuse("a snapshot of another batch".into()));
+        }
+        let saved = snapshot.__len__();
+        let which = match which {
+            Some(w) => slot_list(&w, saved)?,
+            None => (0..saved).collect(),
+        };
+        let slots = match slots {
+            Some(s) => slot_list(&s, self.inner.len())?,
+            None => snapshot.slots.clone(),
+        };
+        if slots.len() != which.len() {
+            return Err(refuse("one saved slot per slot".into()));
+        }
+        let inner = &mut self.inner;
+        let snap = &snapshot.inner;
+        py.allow_threads(|| match (inner, snap) {
+            (Inner::Cpu(b), SnapInner::Cpu(saved)) => {
+                let mut seen = vec![false; b.len()];
+                for &k in &slots {
+                    if std::mem::replace(&mut seen[k], true) {
+                        return Err(format!("slot {k} named twice"));
+                    }
+                }
+                for (&k, &w) in slots.iter().zip(&which) {
+                    b.restore(k, &saved[w])?;
+                }
+                Ok(())
+            }
+            #[cfg(feature = "cuda")]
+            (Inner::Gpu(b), SnapInner::Gpu(saved)) => b.restore(saved, &slots, &which),
+            #[cfg(feature = "cuda")]
+            _ => Err("a snapshot of another backend".into()),
+        })
+        .map_err(refuse)
+    }
+
+    /// The state of the game in `slot` as JSON text (the engine's checkpoint), which
+    /// `load_state` takes back; None when the slot holds no game.
+    fn export_state(&mut self, slot: usize) -> PyResult<Option<String>> {
+        if slot >= self.inner.len() {
+            return Err(refuse(format!("slot {slot} out of range")));
+        }
+        let state = self.inner.export_state(slot).map_err(refuse)?;
+        state
+            .map(|v| serde_json::to_string(&v).map_err(|e| refuse(e.to_string())))
+            .transpose()
+    }
+
+    /// Put a game's state (JSON text or bytes, as `export_state` gives it) into `slot`,
+    /// replacing what was there: it plays from that state on as a game started there would.
+    /// The board must be the batch's size; a game the engine cannot continue refuses the slot
+    /// (status 4), as in `reset`.
+    fn load_state(&mut self, py: Python<'_>, slot: usize, state: &Bound<'_, PyAny>) -> PyResult<()> {
+        if slot >= self.inner.len() {
+            return Err(refuse(format!("slot {slot} out of range")));
+        }
+        let text: Vec<u8> = if let Ok(t) = state.extract::<String>() {
+            t.into_bytes()
+        } else {
+            state.extract::<Vec<u8>>()?
+        };
+        let size = self.size;
+        let inner = &mut self.inner;
+        py.allow_threads(|| {
+            let value: serde_json::Value =
+                serde_json::from_slice(&text).map_err(|e| format!("state: {e}"))?;
+            let game = Game::import(&value)?;
+            if game.width != size || game.tiles.len() != (size * size) as usize {
+                return Err(format!("the game's board is not {size} by {size}"));
+            }
+            inner.load_game(slot, game)
+        })
+        .map_err(refuse)
     }
 
     /// Per slot: 0 empty, 1 playing, 2 ended, 3 truncated, 4 refused, 5 failed (`STATUS`).
@@ -883,6 +1076,7 @@ fn table_decode<'py>(
 #[pymodule(name = "engine_fast")]
 fn python_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Batch>()?;
+    m.add_class::<Snapshot>()?;
     m.add_function(wrap_pyfunction!(table_slots, m)?)?;
     m.add_function(wrap_pyfunction!(table_blocks, m)?)?;
     m.add_function(wrap_pyfunction!(table_encode, m)?)?;

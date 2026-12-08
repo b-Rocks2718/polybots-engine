@@ -345,12 +345,8 @@ impl Batch {
 
     /// The view of the next seat in turn order after the player to move (`other_view`), for
     /// the privileged critic only: it shows what the mover's view hides. None when the slot is
-    /// not playing or the game has one player. Refused for a game put in with `load`, which is
-    /// someone's live game: there the other seat's view is the opponent's hidden information.
+    /// not playing or the game has one player.
     pub fn other_view(&self, slot: usize) -> Result<Option<View>, String> {
-        if self.slots.get(slot).is_some_and(|s| s.seat.is_some()) {
-            return Err("other_view is not given for a loaded game".into());
-        }
         Ok(self
             .playing(slot)
             .map(|(g, _)| other_view(g, &self.tables))

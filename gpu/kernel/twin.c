@@ -124,10 +124,15 @@ int32_t ef_twin_previews(const EfGame *g, const EfTables *t, const EfMenu *m, in
     *arg = r.arg;
     return r.code;
 }
+/* the bytes of the work and of a list of the default capacity */
 void ef_twin_menu_sizes(int64_t *work, int64_t *menu) {
     *work = (int64_t)sizeof(EfMenuWork);
-    *menu = (int64_t)sizeof(EfMenu);
+    *menu = (int64_t)ef_menu_size(EF_MAX_ROWS);
 }
+/* the bytes of a list of capacity `cap`, or -1 for a capacity a list may not have */
+int64_t ef_twin_menu_size(int32_t cap) { return ef_menu_cap_ok(cap) ? (int64_t)ef_menu_size(cap) : -1; }
+/* an empty list of capacity `cap` (ef_menu_cap_ok) in memory of ef_twin_menu_size(cap) bytes */
+void ef_twin_menu_init(EfMenu *m, int32_t cap) { ef_menu_init(m, cap); }
 int32_t ef_twin_max_rows(void) { return EF_MAX_ROWS; }
 /* step.rs command on the host build */
 int32_t ef_twin_command(EfGame *g, const EfTables *t, const EfMove *move, int64_t *arg) {

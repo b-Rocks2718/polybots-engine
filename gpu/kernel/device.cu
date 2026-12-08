@@ -14,16 +14,19 @@
 #error "the device batch needs the legacy default stream"
 #endif
 
-/* A launch's capacities: every block in it has room for `tiles` tiles and `units` units, and
- * every view room for `tiles` tiles. */
+/* A launch's capacities: every block in it has room for `tiles` tiles and `units` units, every
+ * view room for `tiles` tiles, and every legal list room for `rows` rows (menu.h; laid end to end
+ * at ef_menu_size(rows) bytes each). */
 typedef struct {
-    int32_t tiles, units;
+    int32_t tiles, units, rows;
 } EfCaps;
 static int ef_caps_ok(EfCaps c) { return c.tiles >= 1 && c.tiles <= EF_MAX_TILES && c.units >= 1 && c.units <= EF_MAX_UNITS; }
 /* game i, and view i, of a buffer of them laid end to end */
 #define EF_AT(b, c, i) ((EfGame *)((char *)(b) + (size_t)ef_block_size((c).tiles, (c).units) * (size_t)(i)))
 #define EF_CAT(b, c, i) ((const EfGame *)((const char *)(b) + (size_t)ef_block_size((c).tiles, (c).units) * (size_t)(i)))
 #define EF_VIEW_AT(v, c, i) ((EfView *)((char *)(v) + (size_t)ef_view_size((c).tiles) * (size_t)(i)))
+#define EF_MENU_AT(m, c, i) ((EfMenu *)((char *)(m) + ef_menu_size((c).rows) * (size_t)(i)))
+#define EF_CMENU_AT(m, c, i) ((const EfMenu *)((const char *)(m) + ef_menu_size((c).rows) * (size_t)(i)))
 
 /* the step, compiled once and called by both step kernels (inlining it into each doubled the
  * build time) */
@@ -42,7 +45,16 @@ __device__ __noinline__ EfResult ef_device_menu(const EfGame *g, EfCaps caps, co
 __global__ void k_menus(const EfGame *games, EfCaps caps, int count, const EfTables *tables, EfMenuWork *work, EfMenu *menus, EfResult *results) {
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= count) return;
-    results[g] = ef_device_menu(EF_CAT(games, caps, g), caps, tables, &work[g], &menus[g]);
+    EfMenu *m = EF_MENU_AT(menus, caps, g);
+    ef_menu_init(m, caps.rows);
+    results[g] = ef_device_menu(EF_CAT(games, caps, g), caps, tables, &work[g], m);
+}
+
+/* every list of a batch empty, with the batch's capacity */
+__global__ void k_menu_init(EfMenu *menus, EfCaps caps, int count) {
+    int g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= count) return;
+    ef_menu_init(EF_MENU_AT(menus, caps, g), caps.rows);
 }
 
 /* the batch's slots: index -2 refreshes a slot after its upload (its check result first), -1
@@ -84,7 +96,7 @@ typedef struct {
     int32_t *scalars;
     int64_t *players;
     int16_t *tech;
-    int16_t (*previews)[4];   /* EF_MAX_ROWS per slot, or NULL */
+    int16_t (*previews)[4];   /* the list's capacity (EfMenu cap) per slot, or NULL */
     /* the outputs from the game (EfOptional), in device memory; NULL when none was asked for */
     const struct EfOptional *optional;
     /* the other seat's view (outputs.h ef_other_view) and its exported arrays, laid out as the
@@ -106,12 +118,13 @@ __device__ void ef_slot_epilogue(int g, EfMenu *m, int32_t before, EfView *v, in
     int playing = status == EF_PLAYING;
     int32_t len = playing ? m->len : 0;
     int32_t top = before > m->len ? before : m->len;
-    if (top > EF_MAX_ROWS) top = EF_MAX_ROWS;
+    if (top > m->cap) top = m->cap;
+    EfRow *rows = EF_ROWS(m);
     for (int32_t k = len; k < top; k++)
-        for (int f = 0; f < 6; f++) m->rows[k].f[f] = 0;
+        for (int f = 0; f < 6; f++) rows[k].f[f] = 0;
     m->len = len;
     if (o.previews) {
-        int16_t (*pv)[4] = o.previews + (size_t)g * EF_MAX_ROWS;
+        int16_t (*pv)[4] = o.previews + (size_t)g * (size_t)m->cap;
         for (int32_t k = len; k < top; k++)
             for (int f = 0; f < 4; f++) pv[k][f] = 0;
     }
@@ -182,7 +195,7 @@ __device__ __noinline__ EfResult ef_slot_outputs(int g, const EfGame *game, cons
 __device__ EfResult ef_run_slot(int g, EfGame *games, EfCaps caps, const EfTables *tables, EfResult *checks,
                                 EfMenuWork *work, EfMenu *menus, EfView *views, int32_t index, int32_t *status,
                                 int32_t *winners, int32_t *counts, EfOut o) {
-    EfMenu *m = &menus[g];
+    EfMenu *m = EF_MENU_AT(menus, caps, g);
     int32_t before = m->len;
     EfResult r = checks[g];
     EfGame *game = EF_AT(games, caps, g);
@@ -190,7 +203,7 @@ __device__ EfResult ef_run_slot(int g, EfGame *games, EfCaps caps, const EfTable
         r = ef_device_slot(game, tables, &work[g], m, EF_VIEW_AT(views, caps, g), index, &status[g], &winners[g]);
     /* the optional outputs of a slot left playing, for its player to move */
     if (r.code == EF_OK && status[g] == EF_PLAYING && o.previews)
-        r = ef_menu_previews(game, tables, m, o.previews + (size_t)g * EF_MAX_ROWS);
+        r = ef_menu_previews(game, tables, m, o.previews + (size_t)g * (size_t)m->cap);
     if (r.code == EF_OK && status[g] == EF_PLAYING && o.optional)
         r = ef_slot_outputs(g, game, tables, EF_VIEW_AT(views, caps, g), o.optional, o.cells);
     if (r.code == EF_OK && status[g] == EF_PLAYING && o.other_views)
@@ -213,7 +226,7 @@ __global__ void k_slots(EfGame *games, EfCaps caps, int count, const EfTables *t
     if (index[g] <= -3) {
         /* a reset that failed on the host (GpuBatch::reset): the slot stops, refused (-3) or
          * failed (-4), and exports nothing of the game it held */
-        EfMenu *m = &menus[g];
+        EfMenu *m = EF_MENU_AT(menus, caps, g);
         int32_t before = m->len;
         status[g] = index[g] == -4 ? EF_FAILED : EF_REFUSED;
         winners[g] = 0;
@@ -253,31 +266,33 @@ __global__ void k_device_step(EfGame *games, EfCaps caps, int count, const EfTab
 
 /* A uniform random legal row per playing slot, never Resign (kind 35), -1 elsewhere: the
  * benchmark's policy, on the device (batch_bench's on the host) */
-__global__ void k_random_actions(const EfMenu *menus, const int32_t *status, const int32_t *counts, int count,
+__global__ void k_random_actions(const EfMenu *menus, EfCaps caps, const int32_t *status, const int32_t *counts, int count,
                                  uint64_t seed, int32_t *actions) {
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= count) return;
     if (status[g] != EF_PLAYING) { actions[g] = -1; return; }
+    const EfRow *rows = EF_CROWS(EF_CMENU_AT(menus, caps, g));
     int32_t n = counts[g], kept = 0;
-    for (int32_t k = 0; k < n; k++) kept += menus[g].rows[k].f[0] != 35;
+    for (int32_t k = 0; k < n; k++) kept += rows[k].f[0] != 35;
     if (kept == 0) { actions[g] = 0; return; }
     uint64_t x = seed ^ (0x9E3779B97F4A7C15ull * (uint64_t)(g + 1));
     x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 27; x *= 0x94D049BB133111EBull; x ^= x >> 31;
     int32_t pick = (int32_t)(x % (uint64_t)kept);
     for (int32_t k = 0; k < n; k++) {
-        if (menus[g].rows[k].f[0] == 35) continue;
+        if (rows[k].f[0] == 35) continue;
         if (pick-- == 0) { actions[g] = k; return; }
     }
 }
 
 /* the rows of every slot, packed: slot g's rows from offsets[g] on */
-__global__ void k_gather_rows(const EfMenu *menus, int count, const int64_t *offsets, const int32_t *counts, int64_t total,
-                              EfRow *rows) {
+__global__ void k_gather_rows(const EfMenu *menus, EfCaps caps, int count, const int64_t *offsets, const int32_t *counts,
+                              int64_t total, EfRow *rows) {
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= count) return;
     /* the caller sized `rows` from its own counts: a slot that would not fit is left out */
     if (offsets[g] < 0 || offsets[g] > total - counts[g]) return;
-    for (int k = 0; k < counts[g]; k++) rows[offsets[g] + k] = menus[g].rows[k];
+    const EfRow *from = EF_CROWS(EF_CMENU_AT(menus, caps, g));
+    for (int k = 0; k < counts[g]; k++) rows[offsets[g] + k] = from[k];
 }
 
 __global__ void k_float_cases(int32_t op, int64_t count, const uint32_t *args, uint64_t *out) {
@@ -404,7 +419,7 @@ int ef_cuda_float_cases(int32_t op, int64_t count, const uint32_t *args, uint64_
  * blocks into `back`; 0, or the CUDA error code. */
 int ef_cuda_games_roundtrip(const EfGame *games, int32_t count, int32_t tile_cap, int32_t unit_cap, EfGame *back, uint64_t *digests, int64_t *probes) {
     if (count <= 0) return 0;
-    EfCaps caps = {tile_cap, unit_cap};
+    EfCaps caps = {tile_cap, unit_cap, EF_MAX_ROWS};
     if (!ef_caps_ok(caps)) return (int)cudaErrorInvalidValue;
     size_t stride = (size_t)ef_block_size(tile_cap, unit_cap);
     EfGame *d_games = NULL;
@@ -433,7 +448,7 @@ int ef_cuda_games_roundtrip(const EfGame *games, int32_t count, int32_t tile_cap
 int ef_cuda_views(const EfGame *games, int32_t count, int32_t tile_cap, int32_t unit_cap, const EfTables *tables, const int32_t *viewers, EfView *views,
                   int32_t *results) {
     if (count <= 0) return 0;
-    EfCaps caps = {tile_cap, unit_cap};
+    EfCaps caps = {tile_cap, unit_cap, EF_MAX_ROWS};
     if (!ef_caps_ok(caps)) return (int)cudaErrorInvalidValue;
     size_t stride = (size_t)ef_block_size(tile_cap, unit_cap), view_size = (size_t)ef_view_size(tile_cap);
     EfGame *d_games = NULL;
@@ -467,11 +482,66 @@ int ef_cuda_views(const EfGame *games, int32_t count, int32_t tile_cap, int32_t 
     return (int)e;
 }
 
+/* ---- copies of whole slots on the device (copy, snapshot, restore) ---- */
+
+/* One per-slot array of a batch: slot g's entry is `bytes` bytes at base + g * bytes. A packed
+ * slot (a snapshot) holds every region's entry at its `offset`. */
+#define EF_MAX_REGIONS 32
+typedef struct {
+    uint64_t base, bytes, offset;
+} EfRegion;
+typedef struct {
+    int32_t count, pad;
+    uint64_t total;   /* the bytes of one packed slot, a multiple of 8 */
+    EfRegion r[EF_MAX_REGIONS];
+} EfRegions;
+
+/* the widest word that divides `bytes` (every base is cudaMalloc's, aligned to 256) */
+__device__ static uint64_t ef_region_word(uint64_t bytes) {
+    return bytes % 8 == 0 ? 8 : bytes % 4 == 0 ? 4 : bytes % 2 == 0 ? 2 : 1;
+}
+
+/* copy `bytes` bytes from `from` to `to`, both aligned to `w`, with this CUDA block's threads */
+__device__ static void ef_block_copy(char *to, const char *from, uint64_t bytes, uint64_t w) {
+    uint64_t n = bytes / w;
+    if (w == 8)
+        for (uint64_t k = threadIdx.x; k < n; k += blockDim.x) ((uint64_t *)to)[k] = ((const uint64_t *)from)[k];
+    else if (w == 4)
+        for (uint64_t k = threadIdx.x; k < n; k += blockDim.x) ((uint32_t *)to)[k] = ((const uint32_t *)from)[k];
+    else if (w == 2)
+        for (uint64_t k = threadIdx.x; k < n; k += blockDim.x) ((uint16_t *)to)[k] = ((const uint16_t *)from)[k];
+    else
+        for (uint64_t k = threadIdx.x; k < n; k += blockDim.x) to[k] = from[k];
+}
+
+/* CUDA block b packs slot slots[b] into packed slot b of `buf` */
+__global__ void k_pack_slots(const EfRegions *rg, const int32_t *slots, int count, char *buf) {
+    int b = blockIdx.x;
+    if (b >= count) return;
+    for (int32_t i = 0; i < rg->count; i++) {
+        const EfRegion *r = &rg->r[i];
+        const char *from = (const char *)(uintptr_t)r->base + (size_t)slots[b] * r->bytes;
+        ef_block_copy(buf + (size_t)b * rg->total + r->offset, from, r->bytes, ef_region_word(r->bytes));
+    }
+}
+
+/* CUDA block b writes packed slot which[b] of `buf` into slot slots[b] (the slots distinct) */
+__global__ void k_unpack_slots(const EfRegions *rg, const int32_t *slots, const int32_t *which, int count, const char *buf) {
+    int b = blockIdx.x;
+    if (b >= count) return;
+    for (int32_t i = 0; i < rg->count; i++) {
+        const EfRegion *r = &rg->r[i];
+        char *to = (char *)(uintptr_t)r->base + (size_t)slots[b] * r->bytes;
+        ef_block_copy(to, buf + (size_t)which[b] * rg->total + r->offset, r->bytes, ef_region_word(r->bytes));
+    }
+}
+
 /* ---- a batch that stays on the device ---- */
 struct EfDevice {
     int32_t games;
     EfCaps caps;                  /* every slot's capacities */
     size_t stride, view_size;     /* the bytes of each slot's block and view */
+    size_t menu_size;             /* the bytes of each slot's legal list (ef_menu_size(caps.rows)) */
     EfGame *d_games;
     EfTables *d_tables;
     int32_t *d_viewers;
@@ -506,6 +576,12 @@ struct EfDevice {
     /* the staging area of an upload (blocks, then their slots), grown as needed */
     void *d_staging;
     size_t staging_size;
+    /* every per-slot array a slot copy moves (ef_regions), in device memory and the host's
+     * copy; the staging area of a copy (packed slots, then the slot lists), grown as needed */
+    EfRegions *d_regions;
+    EfRegions regions;
+    void *d_copy;
+    size_t copy_size;
 };
 
 /* Every host copy a batch makes goes through here and is counted: the device loop's copy guard
@@ -521,6 +597,53 @@ static cudaError_t ef_copy_async(EfDevice *d, void *dst, const void *src, size_t
     if (kind == cudaMemcpyHostToDevice) d->to_device += bytes;
     if (kind == cudaMemcpyDeviceToHost) d->to_host += bytes;
     return cudaMemcpyAsync(dst, src, bytes, kind, stream);
+}
+
+/* The per-slot arrays a slot copy moves: everything a slot's next step reads or the device
+ * arrays export (its block and check, its list, its views, its status and every exported
+ * output), and nothing that is only a step's scratch (the menu work, the searches' scratch).
+ * Uploaded once, at create. */
+static cudaError_t ef_regions(EfDevice *d) {
+    EfRegions *g = &d->regions;
+    memset(g, 0, sizeof *g);
+    size_t t = (size_t)(d->out.techs > 0 ? d->out.techs : 1);
+    size_t cells = (size_t)d->out.cells;
+#define EF_REGION(ptr, n)                                                         \
+    do {                                                                          \
+        if ((ptr) != NULL) {                                                      \
+            if (g->count >= EF_MAX_REGIONS) return cudaErrorInvalidValue;        \
+            g->r[g->count].base = (uint64_t)(uintptr_t)(ptr);                     \
+            g->r[g->count].bytes = (uint64_t)(n);                                 \
+            g->r[g->count].offset = g->total;                                     \
+            g->total += ((uint64_t)(n) + 7) / 8 * 8;                              \
+            g->count++;                                                           \
+        }                                                                         \
+    } while (0)
+    EF_REGION(d->d_games, d->stride);
+    EF_REGION(d->d_checks, sizeof(EfResult));
+    EF_REGION(d->d_results, sizeof(EfResult));
+    EF_REGION(d->d_menus, d->menu_size);
+    EF_REGION(d->d_views, d->view_size);
+    EF_REGION(d->d_status, sizeof(int32_t));
+    EF_REGION(d->d_winners, sizeof(int32_t));
+    EF_REGION(d->d_counts, sizeof(int32_t));
+    EF_REGION(d->d_applied, sizeof(int32_t));
+    EF_REGION(d->out.scalars, EF_OUT_SCALARS * sizeof(int32_t));
+    EF_REGION(d->out.players, EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
+    EF_REGION(d->out.tech, t * sizeof(int16_t));
+    EF_REGION(d->out.previews, (size_t)d->caps.rows * sizeof(int16_t[4]));
+    for (int p = 0; p < EF_PLANES; p++) EF_REGION(d->optional.planes[p], cells * sizeof(int16_t));
+    EF_REGION(d->optional.income, sizeof(int32_t));
+    EF_REGION(d->optional.city_score, cells * sizeof(int32_t));
+    EF_REGION(d->optional.progression, EF_PROGRESSION_LEN * sizeof(int32_t));
+    EF_REGION(d->out.other_views, d->view_size);
+    EF_REGION(d->out.other_scalars, EF_OUT_SCALARS * sizeof(int32_t));
+    EF_REGION(d->out.other_players, EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
+    EF_REGION(d->out.other_tech, t * sizeof(int16_t));
+#undef EF_REGION
+    cudaError_t e = cudaMalloc(&d->d_regions, sizeof(EfRegions));
+    if (e == cudaSuccess) e = ef_copy(d, d->d_regions, g, sizeof(EfRegions), cudaMemcpyHostToDevice);
+    return e;
 }
 
 void ef_cuda_destroy(EfDevice *d) {
@@ -562,15 +685,17 @@ void ef_cuda_destroy(EfDevice *d) {
     if (d->stepped) cudaEventDestroy(d->stepped);
     if (d->stream) cudaStreamDestroy(d->stream);
     cudaFreeHost(d->h_word);
+    cudaFree(d->d_regions);
+    cudaFree(d->d_copy);
     free(d);
 }
 
 /* Device memory for `games` slots whose blocks hold `tile_cap` tiles and `unit_cap` units, with
  * room for `techs` technology ids in the exported arrays; NULL with the CUDA error code in
  * *error when it fails. */
-EfDevice *ef_cuda_create(int32_t games, int32_t tile_cap, int32_t unit_cap, int32_t techs, int32_t outputs, int32_t *error) {
-    EfCaps caps = {tile_cap, unit_cap};
-    if (games <= 0 || !ef_caps_ok(caps) || techs < 0 || techs > 4096 || (outputs & ~EF_WANT_ALL)) {
+EfDevice *ef_cuda_create(int32_t games, int32_t tile_cap, int32_t unit_cap, int32_t max_rows, int32_t techs, int32_t outputs, int32_t *error) {
+    EfCaps caps = {tile_cap, unit_cap, max_rows};
+    if (games <= 0 || !ef_caps_ok(caps) || !ef_menu_cap_ok(max_rows) || techs < 0 || techs > 4096 || (outputs & ~EF_WANT_ALL)) {
         *error = (int)cudaErrorInvalidValue;
         return NULL;
     }
@@ -582,6 +707,7 @@ EfDevice *ef_cuda_create(int32_t games, int32_t tile_cap, int32_t unit_cap, int3
     d->caps = caps;
     d->stride = stride;
     d->view_size = (size_t)ef_view_size(tile_cap);
+    d->menu_size = ef_menu_size(max_rows);
     d->out.techs = techs;
     d->out.cells = tile_cap;
     d->out.view_size = d->view_size;
@@ -600,8 +726,8 @@ EfDevice *ef_cuda_create(int32_t games, int32_t tile_cap, int32_t unit_cap, int3
     if (e == cudaSuccess) e = cudaMemset(d->out.tech, 0xFF, n * (size_t)(techs > 0 ? techs : 1) * sizeof(int16_t));
     if (e == cudaSuccess) e = cudaMemset(d->d_applied, 0, n * sizeof(int32_t));
     if (e == cudaSuccess && (outputs & EF_WANT_PREVIEWS)) {
-        e = cudaMalloc((void **)&d->out.previews, n * EF_MAX_ROWS * sizeof(int16_t[4]));
-        if (e == cudaSuccess) e = cudaMemset(d->out.previews, 0, n * EF_MAX_ROWS * sizeof(int16_t[4]));
+        e = cudaMalloc((void **)&d->out.previews, n * (size_t)max_rows * sizeof(int16_t[4]));
+        if (e == cudaSuccess) e = cudaMemset(d->out.previews, 0, n * (size_t)max_rows * sizeof(int16_t[4]));
     }
     /* all bits set: -1 in every entry until the slot runs */
     for (int p = 0; p < EF_PLANES; p++)
@@ -647,7 +773,7 @@ EfDevice *ef_cuda_create(int32_t games, int32_t tile_cap, int32_t unit_cap, int3
     if (e == cudaSuccess) e = cudaMalloc(&d->d_moves, n * sizeof(EfMove));
     if (e == cudaSuccess) e = cudaMalloc(&d->d_elapsed, n * sizeof(int32_t));
     if (e == cudaSuccess) e = cudaMalloc(&d->d_work, n * sizeof(EfMenuWork));
-    if (e == cudaSuccess) e = cudaMalloc(&d->d_menus, n * sizeof(EfMenu));
+    if (e == cudaSuccess) e = cudaMalloc(&d->d_menus, n * d->menu_size);
     if (e == cudaSuccess) e = cudaMalloc(&d->d_index, n * sizeof(int32_t));
     if (e == cudaSuccess) e = cudaMalloc(&d->d_status, n * sizeof(int32_t));
     if (e == cudaSuccess) e = cudaMalloc(&d->d_winners, n * sizeof(int32_t));
@@ -658,12 +784,17 @@ EfDevice *ef_cuda_create(int32_t games, int32_t tile_cap, int32_t unit_cap, int3
     if (e == cudaSuccess) e = cudaMemset(d->d_moves, 0, n * sizeof(EfMove));
     if (e == cudaSuccess) e = cudaMemset(d->d_games, 0, n * stride);
     if (e == cudaSuccess) e = cudaMemset(d->d_views, 0xFF, n * d->view_size);
-    if (e == cudaSuccess) e = cudaMemset(d->d_menus, 0, n * sizeof(EfMenu));
+    if (e == cudaSuccess) e = cudaMemset(d->d_menus, 0, n * d->menu_size);
+    if (e == cudaSuccess) {
+        k_menu_init<<<(unsigned)((games + 31) / 32), 32>>>(d->d_menus, d->caps, games);
+        e = cudaGetLastError();
+    }
     /* an empty slot holds a zero block, which fails the check, so it has a result too */
     if (e == cudaSuccess) {
         k_check<<<(unsigned)((games + 31) / 32), 32>>>(d->d_games, d->caps, 0, games, d->d_checks);
         e = cudaGetLastError();
     }
+    if (e == cudaSuccess) e = ef_regions(d);
     *error = (int)e;
     if (e != cudaSuccess) { ef_cuda_destroy(d); return NULL; }
     return d;
@@ -751,7 +882,7 @@ int ef_cuda_memory(uint64_t *free_bytes, uint64_t *total_bytes) {
 int ef_cuda_advance(EfGame *games, int32_t count, int32_t tile_cap, int32_t unit_cap, const EfTables *tables, const EfMove *moves, EfResult *results,
                     int32_t *elapsed) {
     if (count <= 0) return 0;
-    EfCaps caps = {tile_cap, unit_cap};
+    EfCaps caps = {tile_cap, unit_cap, EF_MAX_ROWS};
     if (!ef_caps_ok(caps)) return (int)cudaErrorInvalidValue;
     size_t stride = (size_t)ef_block_size(tile_cap, unit_cap);
     EfGame *d_games = NULL;
@@ -789,7 +920,7 @@ int ef_cuda_advance(EfGame *games, int32_t count, int32_t tile_cap, int32_t unit
 /* the legal list of each of `count` blocks: menus[k] and results[k] per block */
 int ef_cuda_menus(const EfGame *games, int32_t count, int32_t tile_cap, int32_t unit_cap, const EfTables *tables, EfMenu *menus, EfResult *results) {
     if (count <= 0) return 0;
-    EfCaps caps = {tile_cap, unit_cap};
+    EfCaps caps = {tile_cap, unit_cap, EF_MAX_ROWS};
     if (!ef_caps_ok(caps)) return (int)cudaErrorInvalidValue;
     size_t stride = (size_t)ef_block_size(tile_cap, unit_cap);
     EfGame *d_games = NULL;
@@ -801,7 +932,7 @@ int ef_cuda_menus(const EfGame *games, int32_t count, int32_t tile_cap, int32_t 
     cudaError_t e = cudaMalloc(&d_games, n * stride);
     if (e == cudaSuccess) e = cudaMalloc(&d_tables, sizeof(EfTables));
     if (e == cudaSuccess) e = cudaMalloc(&d_work, n * sizeof(EfMenuWork));
-    if (e == cudaSuccess) e = cudaMalloc(&d_menus, n * sizeof(EfMenu));
+    if (e == cudaSuccess) e = cudaMalloc(&d_menus, n * ef_menu_size(EF_MAX_ROWS));
     if (e == cudaSuccess) e = cudaMalloc(&d_results, n * sizeof(EfResult));
     if (e == cudaSuccess) e = cudaMemcpy(d_games, games, n * stride, cudaMemcpyHostToDevice);
     void *d_scratch = NULL;
@@ -810,7 +941,7 @@ int ef_cuda_menus(const EfGame *games, int32_t count, int32_t tile_cap, int32_t 
         k_menus<<<(unsigned)((count + 31) / 32), 32>>>(d_games, caps, count, d_tables, d_work, d_menus, d_results);
         e = cudaGetLastError();
     }
-    if (e == cudaSuccess) e = cudaMemcpy(menus, d_menus, n * sizeof(EfMenu), cudaMemcpyDeviceToHost);
+    if (e == cudaSuccess) e = cudaMemcpy(menus, d_menus, n * ef_menu_size(EF_MAX_ROWS), cudaMemcpyDeviceToHost);
     if (e == cudaSuccess) e = cudaMemcpy(results, d_results, n * sizeof(EfResult), cudaMemcpyDeviceToHost);
     cudaFree(d_games);
     cudaFree(d_tables);
@@ -887,8 +1018,8 @@ int ef_cuda_read_rows(EfDevice *d, const int64_t *offsets, int64_t total, EfRow 
     }
     e = ef_copy(d, d->d_offsets, offsets, (size_t)d->games * sizeof(int64_t), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) return (int)e;
-    k_gather_rows<<<(unsigned)((d->games + threads - 1) / threads), (unsigned)threads>>>(d->d_menus, d->games, d->d_offsets,
-                                                                                       d->d_counts, total, d->d_rows);
+    k_gather_rows<<<(unsigned)((d->games + threads - 1) / threads), (unsigned)threads>>>(d->d_menus, d->caps, d->games,
+                                                                                       d->d_offsets, d->d_counts, total, d->d_rows);
     e = cudaGetLastError();
     if (e == cudaSuccess && total > 0) e = ef_copy(d, rows, d->d_rows, (size_t)total * sizeof(EfRow), cudaMemcpyDeviceToHost);
     return (int)e;
@@ -924,7 +1055,7 @@ int ef_cuda_exports(EfDevice *d, EfExports *x) {
     x->winners = (uint64_t)(uintptr_t)d->d_winners;
     x->counts = (uint64_t)(uintptr_t)d->d_counts;
     x->applied = (uint64_t)(uintptr_t)d->d_applied;
-    x->rows = (uint64_t)(uintptr_t)((char *)d->d_menus + offsetof(EfMenu, rows));
+    x->rows = (uint64_t)(uintptr_t)((char *)d->d_menus + sizeof(EfMenu));
     x->tiles = (uint64_t)(uintptr_t)((char *)d->d_views + sizeof(EfView));
     x->scalars = (uint64_t)(uintptr_t)d->out.scalars;
     x->players = (uint64_t)(uintptr_t)d->out.players;
@@ -938,9 +1069,9 @@ int ef_cuda_exports(EfDevice *d, EfExports *x) {
     x->other_scalars = (uint64_t)(uintptr_t)d->out.other_scalars;
     x->other_players = (uint64_t)(uintptr_t)d->out.other_players;
     x->other_tech = (uint64_t)(uintptr_t)d->out.other_tech;
-    x->menu_stride = (uint64_t)sizeof(EfMenu);
+    x->menu_stride = (uint64_t)d->menu_size;
     x->view_stride = (uint64_t)d->view_size;
-    x->max_rows = EF_MAX_ROWS;
+    x->max_rows = d->caps.rows;
     x->planes = EF_VIEW_PLANES;
     x->cells = d->out.cells;
     x->techs = d->out.techs;
@@ -999,8 +1130,98 @@ int ef_cuda_step_device(EfDevice *d, uint64_t actions, int32_t threads, uint32_t
 int ef_cuda_random_actions(EfDevice *d, uint64_t seed, uint64_t actions, int32_t threads) {
     if (threads <= 0 || threads > 1024) return (int)cudaErrorInvalidValue;
     k_random_actions<<<(unsigned)((d->games + threads - 1) / threads), (unsigned)threads, 0, d->stream>>>(
-        d->d_menus, d->d_status, d->d_counts, d->games, seed, (int32_t *)(uintptr_t)actions);
+        d->d_menus, d->caps, d->d_status, d->d_counts, d->games, seed, (int32_t *)(uintptr_t)actions);
     return (int)cudaGetLastError();
+}
+
+/* ---- whole-slot copies on the device ---- */
+
+/* the bytes of one packed slot (a snapshot of one slot) */
+uint64_t ef_cuda_slot_bytes(EfDevice *d) { return d->regions.total; }
+
+/* room for `bytes` in the copy staging area */
+static cudaError_t ef_copy_room(EfDevice *d, size_t bytes) {
+    if (bytes <= d->copy_size) return cudaSuccess;
+    cudaFree(d->d_copy);
+    d->d_copy = NULL;
+    d->copy_size = 0;
+    cudaError_t e = cudaMalloc(&d->d_copy, bytes);
+    if (e == cudaSuccess) d->copy_size = bytes;
+    return e;
+}
+
+static int ef_slots_ok(const EfDevice *d, int32_t count, const int32_t *slots) {
+    for (int32_t k = 0; k < count; k++)
+        if (slots[k] < 0 || slots[k] >= d->games) return 0;
+    return 1;
+}
+
+/* Pack slots `slots` (host memory; repeats allowed) into `count` packed slots at device address
+ * `to` (ef_cuda_slot_bytes each): a snapshot that stays in device memory. Only the slot list
+ * crosses from the host. */
+int ef_cuda_save_slots(EfDevice *d, int32_t count, const int32_t *slots, uint64_t to) {
+    if (count < 0 || !ef_slots_ok(d, count, slots) || (count > 0 && to == 0)) return (int)cudaErrorInvalidValue;
+    if (count == 0) return 0;
+    /* the arrays are read below: a launched step or other users of the device finish first */
+    cudaError_t e = cudaDeviceSynchronize();
+    if (e == cudaSuccess) e = ef_copy_room(d, (size_t)count * sizeof(int32_t));
+    if (e == cudaSuccess) e = ef_copy(d, d->d_copy, slots, (size_t)count * sizeof(int32_t), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) return (int)e;
+    k_pack_slots<<<(unsigned)count, 256>>>(d->d_regions, (const int32_t *)d->d_copy, count, (char *)(uintptr_t)to);
+    e = cudaGetLastError();
+    if (e == cudaSuccess) e = cudaDeviceSynchronize();
+    return (int)e;
+}
+
+/* Write packed slot which[k] of the `saved` packed slots at device address `from` into slot
+ * slots[k], for each k < count (host lists; the slots distinct, which[k] < saved). */
+int ef_cuda_restore_slots(EfDevice *d, int32_t count, const int32_t *slots, const int32_t *which, int32_t saved, uint64_t from) {
+    if (count < 0 || saved < 0 || !ef_slots_ok(d, count, slots) || (count > 0 && from == 0)) return (int)cudaErrorInvalidValue;
+    for (int32_t k = 0; k < count; k++)
+        if (which[k] < 0 || which[k] >= saved) return (int)cudaErrorInvalidValue;
+    if (count == 0) return 0;
+    cudaError_t e = cudaDeviceSynchronize();   /* as ef_cuda_upload */
+    size_t list = (size_t)count * sizeof(int32_t);
+    if (e == cudaSuccess) e = ef_copy_room(d, 2 * list);
+    if (e == cudaSuccess) e = ef_copy(d, d->d_copy, slots, list, cudaMemcpyHostToDevice);
+    if (e == cudaSuccess) e = ef_copy(d, (char *)d->d_copy + list, which, list, cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) return (int)e;
+    k_unpack_slots<<<(unsigned)count, 256>>>(d->d_regions, (const int32_t *)d->d_copy, (const int32_t *)((char *)d->d_copy + list),
+                                            count, (const char *)(uintptr_t)from);
+    e = cudaGetLastError();
+    if (e == cudaSuccess) e = cudaDeviceSynchronize();
+    return (int)e;
+}
+
+/* Copy slots within the batch: slot dst[k] becomes slot sources[which[k]] as it stood before the
+ * call, for each k < count (host lists; the destinations distinct, which[k] < nsources). The
+ * `nsources` distinct sources are packed once into the staging area, then unpacked into every
+ * destination: two launches whatever the count, so one root fans out to every slot of a search
+ * in one call, and a destination may also be a source. Only the slot lists cross from the host. */
+int ef_cuda_copy_slots(EfDevice *d, int32_t nsources, const int32_t *sources, int32_t count, const int32_t *dst,
+                       const int32_t *which) {
+    if (nsources < 0 || count < 0 || !ef_slots_ok(d, nsources, sources) || !ef_slots_ok(d, count, dst))
+        return (int)cudaErrorInvalidValue;
+    for (int32_t k = 0; k < count; k++)
+        if (which[k] < 0 || which[k] >= nsources) return (int)cudaErrorInvalidValue;
+    if (count == 0) return 0;
+    cudaError_t e = cudaDeviceSynchronize();   /* as ef_cuda_upload */
+    size_t packed = (size_t)nsources * d->regions.total;
+    size_t lists = ((size_t)nsources + 2 * (size_t)count) * sizeof(int32_t);
+    if (e == cudaSuccess) e = ef_copy_room(d, packed + lists);
+    char *buf = (char *)d->d_copy;
+    int32_t *d_sources = (int32_t *)(buf + packed);
+    int32_t *d_dst = d_sources + nsources;
+    int32_t *d_which = d_dst + count;
+    if (e == cudaSuccess) e = ef_copy(d, d_sources, sources, (size_t)nsources * sizeof(int32_t), cudaMemcpyHostToDevice);
+    if (e == cudaSuccess) e = ef_copy(d, d_dst, dst, (size_t)count * sizeof(int32_t), cudaMemcpyHostToDevice);
+    if (e == cudaSuccess) e = ef_copy(d, d_which, which, (size_t)count * sizeof(int32_t), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) return (int)e;
+    k_pack_slots<<<(unsigned)nsources, 256>>>(d->d_regions, d_sources, nsources, buf);
+    k_unpack_slots<<<(unsigned)count, 256>>>(d->d_regions, d_dst, d_which, count, buf);
+    e = cudaGetLastError();
+    if (e == cudaSuccess) e = cudaDeviceSynchronize();
+    return (int)e;
 }
 
 /* ---- benchmark only: a stand-in for a policy's forward pass (loop_bench's overlap mode) ---- */

@@ -283,10 +283,9 @@ pub(crate) fn start_match(g: &mut Game, t: &Tables, out: &mut Vec<Action>) -> Re
 }
 
 /// A new game: the state the game environment has after `reset` with candidate details
-/// on (the first viewer memory included). `rules` is the rule text `t` was compiled from. The
-/// state carries it in full when it is the game's asset (`catalog_json`), as the game does; rules
-/// in the engine's own format are named instead, with their SHA-256 (`rules`), which keeps
-/// states small and needs no copy of the file in each.
+/// on (the first viewer memory included). `rules` is the rule text `t` was compiled from: rules
+/// in the engine's own format, which the state names with their SHA-256 (`rules`), so states
+/// stay small and need no copy of the file in each.
 pub fn reset(config: &Config, rules: &str, t: &Tables) -> Result<Game, String> {
     if !t.compiled_from(rules) {
         return Err("the tables were not compiled from the rule text given".into());
@@ -373,12 +372,8 @@ pub fn reset(config: &Config, rules: &str, t: &Tables) -> Result<Game, String> {
     });
     let mut checkpoint = checkpoint;
     // the last key of `game`, where the game writes its catalog
-    match t.source() {
-        Source::Game => checkpoint["game"]["catalog_json"] = json!(rules),
-        Source::Own { name, sha256 } => {
-            checkpoint["game"]["rules"] = json!({"name": name, "sha256": sha256})
-        }
-    }
+    let Source::Own { name, sha256 } = t.source();
+    checkpoint["game"]["rules"] = json!({"name": name, "sha256": sha256});
     let cleared = (0..width)
         .flat_map(|y| (0..width).map(move |x| crate::state::Xy { x, y }))
         .map(crate::mapgen::candidate::cleared_tile)

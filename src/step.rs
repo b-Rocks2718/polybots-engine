@@ -1,7 +1,7 @@
 //! Command execution: one decision's command applied to the state, as the game command manager
 //! runs it.
 //!
-//! The command's wire form is appended to `game.commands`; the manager then alternates between the
+//! The command is counted in `game.commands`; the manager then alternates between the
 //! action stack (last entry first, children appended while the parent is still present, the parent
 //! removed at its saved index) and the next unexecuted command, until both are empty or the current
 //! player has a pending trigger. Queued actions keep the game's JSON form, because the ones still

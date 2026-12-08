@@ -67,7 +67,7 @@ pub const KINDS: [(&str, i32); 29] = [
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Status {
-    /// no game has been started in the slot, or the loaded game waits for another player
+    /// no game has been started in the slot
     #[default]
     Empty = 0,
     /// a player is to move: the view and legal moves are current
@@ -95,25 +95,12 @@ pub enum Applied {
     Rejected = 2,
 }
 
-/// What `Batch::load` read from a serialized state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Loaded {
-    /// the player id of the account the state was loaded for
-    pub seat: i32,
-    /// the number of commands the state holds: the index the next command is sent with
-    pub commands: usize,
-    /// the board's side
-    pub width: i32,
-}
-
 /// The move index that leaves a slot as it is.
 pub const SKIP: i32 = -1;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Slot {
     game: Option<Game>,
-    /// for a game put in with `load`: the one player the slot plays for
-    seat: Option<i32>,
     status: Status,
     reason: String,
     winner: i32,
@@ -123,6 +110,25 @@ struct Slot {
     view: View,
     /// what `view` was last written from, so the next write redoes only changed tiles
     view_kept: view::Kept,
+}
+
+/// A slot saved by `Batch::snapshot`: its game, status, legal list and view.
+#[derive(Clone)]
+pub struct Snapshot {
+    /// the SHA-256 of the rules of the batch it was taken from
+    rules: String,
+    slot: Slot,
+}
+
+impl Snapshot {
+    /// The saved game (None for a slot that held none).
+    pub fn game(&self) -> Option<&Game> {
+        self.slot.game.as_ref()
+    }
+    /// The saved status.
+    pub fn status(&self) -> Status {
+        self.slot.status
+    }
 }
 
 pub struct Batch {
@@ -185,11 +191,6 @@ impl Slot {
             .ok_or("the current player is not in the game")?
             .action
             .id;
-        // a loaded game shows only its own player's turns: no view or moves of another's
-        if self.seat.is_some_and(|seat| seat != mover) {
-            self.stop(Status::Empty, String::new());
-            return Ok(());
-        }
         view::write_kept(g, t, mover, &mut self.view, &mut self.view_kept)?;
         self.offered = menu::menu(g, t)?;
         // a player to move always has a move; a game without one could never go on
@@ -269,7 +270,7 @@ impl Batch {
             let Some(config) = config else { return };
             slot.guarded(|slot| {
                 // (before the reset: a refused reset leaves nothing of the previous game)
-                slot.seat = None;
+                slot.game = None;
                 slot.game = Some(reset::reset(config, catalog, t)?);
                 slot.reason.clear();
                 slot.refresh(t)
@@ -282,37 +283,6 @@ impl Batch {
         Ok(())
     }
 
-    /// Put a serialized multiplayer state (`engine_fast::wire`) in a slot, for the player
-    /// whose account id is `account`. The slot plays only while that player is to move, so its
-    /// view and legal moves are that player's own; while another player is to move it is
-    /// `Empty`, also after a `step` passes the turn on. A state the engine does not take
-    /// refuses the slot, as in `reset`. A `step` here plays on the whole state, hidden parts
-    /// included: its result is a local what-if and must not inform a move in the live game.
-    pub fn load(&mut self, slot: usize, wire: &[u8], account: [u8; 16]) -> Result<Loaded, String> {
-        let decoded = engine_fast::wire::decode(wire)?;
-        let seats: Vec<i32> = (decoded.accounts.iter())
-            .filter(|&&(id, held)| id != 255 && held == account)
-            .map(|&(id, _)| id)
-            .collect();
-        let &[seat] = seats.as_slice() else {
-            return Err("the account has no seat of its own in this game".into());
-        };
-        let loaded = Loaded {
-            seat,
-            commands: decoded.commands.len(),
-            width: decoded.game.width,
-        };
-        let t = &self.tables;
-        let slot = self.slots.get_mut(slot).ok_or("slot out of range")?;
-        slot.guarded(|slot| {
-            slot.reason.clear();
-            slot.seat = Some(seat);
-            slot.game = Some(decoded.game);
-            slot.refresh(t)
-        });
-        Ok(loaded)
-    }
-
     /// Empty a slot.
     pub fn clear(&mut self, slot: usize) {
         if let Some(slot) = self.slots.get_mut(slot) {
@@ -320,21 +290,107 @@ impl Batch {
         }
     }
 
-    /// The slot's legal move `index` as the serialized command the backend takes.
-    pub fn command(&self, slot: usize, index: usize) -> Result<Vec<u8>, String> {
-        let slot = self.slots.get(slot).ok_or("slot out of range")?;
-        let game = (slot.game.as_ref())
-            .filter(|_| slot.status == Status::Playing)
-            .ok_or("the slot is not playing")?;
-        let offered = slot
-            .offered
-            .get(index)
-            .ok_or("no legal move of that index")?;
-        // the game came from outside: a broken invariant is an error here, not a panic
-        catch_unwind(AssertUnwindSafe(|| {
-            engine_fast::wire::encode(game, &self.tables, &offered.action)
-        }))
-        .unwrap_or_else(|_| Err("the engine failed writing the command".into()))
+    /// Copy slots within the batch: for each `(dst, src)`, slot `dst` becomes an exact copy of
+    /// slot `src` as it stood before the call (its game, status, reason, winner, legal list and
+    /// view), so both then play on identically and independently. Each `dst` may be named once;
+    /// a slot may be the source of several copies (one root fanned out to many search slots),
+    /// and a destination may also be a source (every copy reads the slots as they were before
+    /// the call). Nothing changes when an argument is refused.
+    pub fn copy_slots(&mut self, pairs: &[(usize, usize)]) -> Result<(), String> {
+        let n = self.slots.len();
+        let mut named = vec![false; n];
+        for &(dst, src) in pairs {
+            if dst >= n || src >= n {
+                return Err("slot out of range".into());
+            }
+            if std::mem::replace(&mut named[dst], true) {
+                return Err(format!("slot {dst} named twice as a destination"));
+            }
+        }
+        // read every source before any destination is written
+        let sources: Vec<usize> = pairs.iter().map(|&(_, src)| src).collect();
+        let slots = &self.slots;
+        let copies: Vec<Slot> = match &self.pool {
+            Some(pool) if pairs.len() > 1 => {
+                pool.install(|| sources.par_iter().map(|&k| slots[k].clone()).collect())
+            }
+            _ => sources.iter().map(|&k| slots[k].clone()).collect(),
+        };
+        for (&(dst, _), copy) in pairs.iter().zip(copies) {
+            self.slots[dst] = copy;
+        }
+        Ok(())
+    }
+
+    /// Copy slot `src` into every slot of `dst` (`copy_slots` with one source).
+    pub fn clone_slot(&mut self, src: usize, dst: &[usize]) -> Result<(), String> {
+        let pairs: Vec<(usize, usize)> = dst.iter().map(|&d| (d, src)).collect();
+        self.copy_slots(&pairs)
+    }
+
+    /// The whole of a slot as it stands (its game, status, legal list and view), to put back
+    /// later with `restore`, into it or into any other slot of a batch made with the same
+    /// rules. A search branches from a root slot, steps, and restores to rewind.
+    pub fn snapshot(&self, slot: usize) -> Result<Snapshot, String> {
+        let s = self.slots.get(slot).ok_or("slot out of range")?;
+        Ok(Snapshot {
+            rules: self.tables_digest().to_owned(),
+            slot: s.clone(),
+        })
+    }
+
+    /// Put a `snapshot` back into `slot`: the slot is then exactly as the snapshot's slot was
+    /// (the snapshot itself is kept, so it can be restored again).
+    pub fn restore(&mut self, slot: usize, snap: &Snapshot) -> Result<(), String> {
+        if snap.rules != self.tables_digest() {
+            return Err("a snapshot of a batch with other rules".into());
+        }
+        let s = self.slots.get_mut(slot).ok_or("slot out of range")?;
+        *s = snap.slot.clone();
+        Ok(())
+    }
+
+    /// The SHA-256 of the batch's rule text, which every snapshot carries.
+    fn tables_digest(&self) -> &str {
+        let engine_fast::tables::Source::Own { sha256, .. } = self.tables.source();
+        sha256
+    }
+
+    /// Put a game into `slot`, replacing what was there: it plays from that state on as a game
+    /// started there would (its status, view and legal moves are ready to read). A game the
+    /// engine cannot continue refuses the slot (status and reason), as in `reset`; a game made
+    /// for other rules is refused with an error and leaves the slot as it was.
+    pub fn load_game(&mut self, slot: usize, game: Game) -> Result<(), String> {
+        let t = &self.tables;
+        if let Some(sha) = game.rules_sha256() {
+            let engine_fast::tables::Source::Own { sha256, .. } = t.source();
+            if sha != sha256 {
+                return Err("the state names other rules than the batch's".into());
+            }
+        }
+        let s = self.slots.get_mut(slot).ok_or("slot out of range")?;
+        s.guarded(|s| {
+            s.game = Some(game);
+            s.reason.clear();
+            s.refresh(t)
+        });
+        Ok(())
+    }
+
+    /// `load_game` of a state exported as JSON (`export_state`, `Game::export`): a search root,
+    /// a fixed or custom map, or a position to study.
+    pub fn load_state(&mut self, slot: usize, state: &serde_json::Value) -> Result<(), String> {
+        if slot >= self.slots.len() {
+            return Err("slot out of range".into());
+        }
+        let game = Game::import(state)?;
+        self.load_game(slot, game)
+    }
+
+    /// The state of the game in `slot` as JSON (`Game::export`), which `load_state` takes back;
+    /// None when the slot holds no game.
+    pub fn export_state(&self, slot: usize) -> Option<serde_json::Value> {
+        self.slots.get(slot)?.game.as_ref().map(Game::export)
     }
 
     /// Apply one move per slot: an index into the slot's legal moves, or `SKIP`.

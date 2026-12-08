@@ -8,6 +8,34 @@ use crate::tables::{DeviceTables, EfTables};
 /// One legal move: kind, source, target, option, opponent, price (batch `MOVE_FIELDS`).
 pub type Row = [i32; 6];
 
+/// A list's default capacity (`kernel/menu.h` EF_MAX_ROWS): a longer list stops its game.
+pub const DEFAULT_ROWS: usize = 2048;
+/// The capacities a list may have: powers of two from `MIN_ROWS` to `MAX_ROWS_LIMIT`.
+pub const MIN_ROWS: usize = 64;
+pub const MAX_ROWS_LIMIT: usize = 16384;
+
+/// The bytes of one list of capacity `cap` (`kernel/menu.h` ef_menu_size); refuses a capacity
+/// that is not a power of two from `MIN_ROWS` to `MAX_ROWS_LIMIT`.
+pub fn menu_size(cap: usize) -> Result<usize, String> {
+    let bytes = i32::try_from(cap)
+        .ok()
+        // SAFETY: no side effects.
+        .map(|c| unsafe { ef_twin_menu_size(c) })
+        .unwrap_or(-1);
+    usize::try_from(bytes).map_err(|_| {
+        format!("a legal-row capacity is a power of two from {MIN_ROWS} to {MAX_ROWS_LIMIT}, not {cap}")
+    })
+}
+
+/// An empty list of capacity `cap` in u64 words (which keep the C struct's alignment).
+fn new_menu(cap: usize) -> Vec<u64> {
+    let bytes = menu_size(cap).expect("a capacity a list may have");
+    let mut menu = vec![0u64; bytes.div_ceil(8)];
+    // SAFETY: room for a list of this capacity.
+    unsafe { ef_twin_menu_init(menu.as_mut_ptr(), cap as i32) };
+    menu
+}
+
 extern "C" {
     fn ef_twin_menu(
         g: *const EfGame,
@@ -17,6 +45,8 @@ extern "C" {
         arg: *mut i64,
     ) -> i32;
     fn ef_twin_menu_sizes(work: *mut i64, menu: *mut i64);
+    fn ef_twin_menu_size(cap: i32) -> i64;
+    fn ef_twin_menu_init(menu: *mut u64, cap: i32);
     fn ef_twin_previews(
         g: *const EfGame,
         t: *const EfTables,
@@ -49,18 +79,24 @@ pub struct TwinSlot {
 
 impl Default for TwinSlot {
     fn default() -> TwinSlot {
+        TwinSlot::with_rows(DEFAULT_ROWS)
+    }
+}
+
+impl TwinSlot {
+    /// A slot whose legal list has room for `cap` rows (a power of two from `MIN_ROWS` to
+    /// `MAX_ROWS_LIMIT`; panics otherwise).
+    pub fn with_rows(cap: usize) -> TwinSlot {
         let (mut work, mut menu) = (0i64, 0i64);
         // SAFETY: writes two integers.
         unsafe { ef_twin_menu_sizes(&mut work, &mut menu) };
         TwinSlot {
             work: vec![0; (work as usize).div_ceil(8)],
-            menu: vec![0; (menu as usize).div_ceil(8)],
+            menu: new_menu(cap),
             view: crate::view::Views::new(0, 1),
         }
     }
-}
 
-impl TwinSlot {
     /// The slot's status and winner after a reset (`index` None) or after taking its legal
     /// row `index`; Err where the game stopped.
     pub fn run(
@@ -148,7 +184,7 @@ fn twin_menu_with(
     unsafe { ef_twin_menu_sizes(&mut work_size, &mut menu_size) };
     // u64 words keep the C structs' alignment
     let mut work = vec![0u64; (work_size as usize).div_ceil(8)];
-    let mut menu = vec![0u64; (menu_size as usize).div_ceil(8)];
+    let mut menu = new_menu(DEFAULT_ROWS);
     let mut arg = 0;
     // SAFETY: valid blocks; the buffers are at least the C sizes.
     let code = unsafe {
@@ -232,7 +268,7 @@ pub fn device_menus(
         .collect())
 }
 
-/// The rows of one EfMenu (len, pad, then rows of six i32).
+/// The rows of one EfMenu (len, cap, then rows of six i32).
 fn rows(menu: &[u64]) -> Vec<Row> {
     // SAFETY: the words hold an EfMenu's i32 fields.
     let words: &[i32] = unsafe { std::slice::from_raw_parts(menu.as_ptr().cast(), menu.len() * 2) };
