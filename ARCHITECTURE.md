@@ -27,7 +27,7 @@ This file goes from the top down:
 ## 1. The pieces
 
 ```
- rule data (rules/rules-124.json, or the game's own from an install)
+ rule data (rules/rules-124.json)
         |
         v
  Tables ----------------------------------------------+
@@ -44,9 +44,8 @@ This file goes from the top down:
 ```
 
 - **Rule data and `Tables`.** The rule data is a JSON document of units, technologies,
-  terrain and improvements: the engine's own file (`rules/`, its types in `tables.rs`) or the
-  game's own data (`game_rules.rs` reads it into the same types). `tables.rs` compiles either
-  once into lookup tables by id; both give equal tables. Nothing in the engine hard-codes a
+  terrain and improvements, in the engine's own format (`rules/`, its types in `tables.rs`).
+  `tables.rs` compiles it once into lookup tables by id. Nothing in the engine hard-codes a
   unit's statistics or a technology's cost.
 - **`Game`** (`state.rs`) is the whole state of one game: board, units, players, the queued
   actions, the random seeds. It can be exported to and imported from a JSON checkpoint.
@@ -63,7 +62,6 @@ This file goes from the top down:
 | `lib.rs` | the crate root: the module list |
 | `state.rs`, `board.rs`, `inline.rs` | the game state; tiles, units and effect lists; small in-place lists, so copying a game copies no heap data |
 | `tables.rs` | the rule types (the engine's own rule format) and the tables compiled from them |
-| `game_rules.rs` | the game's own rule data read into the rule types |
 | `reset.rs`, `mapgen.rs`, `mapgen/` | a new game: players, then the map generator (candidates, placement, the fairness choice) |
 | `menu.rs`, `menu_cache.rs` | the legal moves; the list kept between decisions, redoing only what changed |
 | `movement.rs`, `combat.rs` | the move search and the attack search behind the legal moves |
@@ -75,7 +73,7 @@ This file goes from the top down:
 | `aquarion.rs`, `elyrion.rs`, `polaris.rs`, `cymanti.rs` | the special tribes' own rules |
 | `random.rs` | the game's seeded random streams |
 | `view.rs`, `viewer.rs` | what one player may know; what a player remembers of units seen earlier |
-| `wire.rs` | reads a game as the game itself serializes it (a live multiplayer state) and writes a legal move as the command to send |
+| `from_view.rs` | the shadow game: a playable `Game` built from one seat's view, extra screen parts and a belief for what the view hides, for search |
 | `queries.rs` | values a player reads off the screen that need a rules computation (income, a unit's panel, a city's work) |
 | `contract.rs` | canonical digests of a game state, used by the tests |
 | `shadow.rs` | a switch that makes every incremental computation also run in full and compare |
@@ -100,7 +98,6 @@ This file goes from the top down:
 | `python/src/lib.rs` | the Python module `engine_fast` |
 | `python/src/device.rs` | the GPU batch's arrays handed to Python in place (CUDA array interface) |
 | `rules/rules-124.json` | the rules of version 124 in the engine's own format |
-| `tools/extract_rules.py` | copies the game's own rule data out of an installed game (optional) |
 
 ## 3. A game's life
 
@@ -151,6 +148,14 @@ partial rules.
   every one of them also run in full and fail the step on any difference.
 - **Moves by index.** `step` takes an index into a slot's sorted legal list, so no move outside
   it can be applied. A bad index is rejected and changes nothing.
+- **Search primitives.** `copy_slots(&[(dst, src)])` and `clone_slot(src, &[dst])` copy whole
+  slots (game, status, legal list, view and the kept incremental state); every source is read
+  as it was before the call, so swaps and rotations work. `snapshot(slot)` / `restore(slot,
+  &snapshot)` save and put back a slot, also into another slot. `load_state(slot, json)` puts
+  an exported game (`export_state`, `Game::export`) into a slot. `load_view(slot, view,
+  config, extras, fill)` puts in the shadow game `Game::from_view` builds from one seat's
+  view, and `load_view_of(dst, src, fill)` the shadow of what the player to move in `src`
+  sees. A copied, restored or loaded slot plays exactly as the slot or game it came from.
 
 ## 6. The GPU backend
 
@@ -167,6 +172,18 @@ partial rules.
   and passes its choices as a device array (`step_device`). Each step copies 8 bytes to the
   host. In Rust, `GpuBatch::step_launch` and `step_wait` split a step so the host can work
   while it runs. Every copy goes through one counter (`traffic()`).
+- **Search primitives on the device.** `GpuBatch` has the CPU batch's `copy_slots`,
+  `clone_slot`, `load_state`, `load_view` and `load_view_of`, and `snapshot(&slots)` /
+  `restore(&snapshot, &slots, &which)`. Copies and snapshots stay in device memory: a copy is
+  two kernel launches whatever the number of slots (pack the sources into a staging buffer,
+  unpack into the destinations), and only the slot lists cross to the device. The staging
+  buffer is allocated on first use; a batch that never copies holds no more memory than before.
+- **The legal-list capacity** is chosen per batch (`with_rows`, Python `max_moves=`): a power of
+  two from 64 to 16 384, default 2048. A slot's list takes `8 + 28 x capacity` bytes (rows
+  and their hash) and its attack previews `8 x capacity`; at the default the layout is the one
+  every batch had before the capacity could be set. A game whose list outgrows the capacity
+  stops (failed, "the device legal list is full"); Arena games on 20 x 20 and 30 x 30 boards
+  can reach lists of several thousand rows, so those batches need a raised capacity.
 - **Starting games.** New games are built on the CPU (the map generator is not ported) and
   uploaded. `queue` builds them ahead of time on background threads, and `restart_finished`
   puts them into finished slots with one upload, without stalling the loop.
@@ -196,7 +213,8 @@ distributed.
 | `tests/move_admission.rs` | a move outside the legal list is refused and leaves the game unchanged |
 | `tests/step_allocations.rs` | the step allocates no heap memory per action in the common cases |
 | `tests/mangrove.rs` | a board feature no rule makes is refused on import |
-| `tests/wire.rs`, `batch/tests/load.rs` | a stored state (a seeded game with placeholder account ids) is read as pinned, what is not a whole state is refused, and a loaded slot plays for the account to move and for no other |
+| `tests/from_view.rs` | the shadow game rebuilds the legal list of the player to move exactly from a fully explored view, at every decision of seeded games and (`--ignored`, needs the records) of 200 replayed Arena games; fogged views are measured and their misses classified |
+| `batch/tests/search.rs` | a cloned, copied, restored or loaded slot equals its source in every observable and plays in step with it; writing to a copy never changes its source; a shadow of a seat's view offers that seat's legal list |
 | `batch/tests/matches_single_games.rs` | the batch plays each game exactly as the single-game calls do, at any number of threads |
 | `batch/tests/outputs.rs` | each output equals its query at every decision; maximum health and the progression lists also equal a second statement of their rule |
 | `batch/tests/other_view.rs`, `gpu/tests/other_view.rs` | the other seat's view is the view of the player the turn passes to next, dead players skipped unless every other player is dead; the GPU's equals the CPU batch's |
@@ -208,7 +226,10 @@ distributed.
 | `gpu/tests/float_conformance.rs` | every floating-point expression gives the same bits in Rust, the host build and the GPU |
 | `gpu/tests/batch_gpu.rs`, `device_loop.rs`, `restarts.rs` | the GPU batch equals the CPU batch slot for slot, through the host calls, the device arrays and restarts (needs `cuda` and a GPU) |
 | `gpu/tests/copies.rs` | no copy between host and device bypasses the byte counter |
-| `python/tests/test_batch.py` | the Python package: shapes and types, moves by index, slots stopping alone, independence from the number of workers, the optional outputs, rule files and their refusal, the action table, loading a stored state |
+| `gpu/tests/search_gpu.rs` | the device's copies, snapshots and loads equal the CPU batch's (device arrays byte for byte), also after device steps; a raised legal-list capacity plays as the CPU batch, and a list past its capacity stops its game alone |
+| `gpu/tests/large_boards.rs` | (`--ignored`, needs the records) Arena games on 18, 20 and 30 boards replayed on the CPU batch and on GPU batches with the default and a raised capacity: equal at every decision, the default stopping exactly the games whose list outgrows it |
+| `python/tests/test_batch.py` | the Python package: shapes and types, moves by index, slots stopping alone, independence from the number of workers, the optional outputs, rule files and their refusal, the action table |
+| `python/tests/test_search.py` | the Python search calls (`copy_slots`, `clone_slot`, `snapshot`, `restore`, `export_state`, `load_state`, `load_view`, `max_moves`) on both backends, and the GPU's equal to the CPU's |
 
 Random play is a smoke test: it reaches rare rules slowly. The tests above compare two
 implementations on the games they reach; they do not prove a rule matches the game where

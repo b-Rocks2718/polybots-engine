@@ -61,8 +61,7 @@ pip builds the extension with maturin.
 
 The package carries the rules (version 124, in the engine's own format), so it runs with
 nothing else installed: no copy of the game is needed, also for players who have the game
-only on a phone or tablet. It can read the game's own rule data from a desktop copy instead:
-see the main README (`tools/extract_rules.py`, then set `ENGINE_FAST_RULES`).
+only on a phone or tablet.
 
 To build the GPU backend from source, run `maturin build --release --features cuda` in
 `python/` on a machine with CUDA 12 and its `nvcc`. `EF_CUDA_ARCH` picks the GPU architecture
@@ -89,15 +88,19 @@ while True:
 
 ## The batch, call by call
 
-**`Batch(games, size=11, workers=1, backend="cpu", outputs=(), rules=None)`**
+**`Batch(games, size=11, workers=1, backend="cpu", outputs=(), rules=None, max_moves=None)`**
 - `games` slots that share one board side: 11 to 30, or 8 for nano.
 - `workers` threads play the games; with one worker they are played on the calling thread.
 - `backend` is `"cpu"` or `"gpu"` (see [The GPU backend](#the-gpu-backend)).
 - `outputs` names the [optional outputs](#optional-outputs) to compute.
+- `max_moves` (gpu backend) is the room for legal moves per slot: a power of two from 64 to
+  16 384, default 2048. A game whose list outgrows it stops (status 5). Raise it for 20 x 20 and
+  30 x 30 boards, whose lists can reach several thousand moves; each slot takes 28 bytes of
+  device memory per move of room (36 with the attack previews). `batch.max_moves` reads it
+  (None on the cpu backend).
 - `rules` is the path of a rule file; the default is the file the `ENGINE_FAST_RULES` variable
-  names (an empty variable counts as unset), else the rules the package carries. A file with a
-  `format` key is read as the engine's own format; any other must be the game's own rule data
-  of version 124 (its SHA-256 is checked), or the call raises.
+  names (an empty variable counts as unset), else the rules the package carries. The file must
+  be in the engine's own format (a `format` key), or the call raises.
 - `batch.rules_sha256` is the SHA-256 of the rule text the batch plays on;
   `engine_fast.RULES_SHA256` is that of the carried file. `engine_fast.RULES` is the rules
   version, 124.
@@ -125,32 +128,37 @@ while True:
 **`status()`**: per slot 0 empty, 1 playing, 2 ended, 3 truncated (reached `action_limit`),
 4 refused, 5 failed. `STATUS` names them.
 
-**`load(slot, state, account)`** and **`command(slot, index)`** (cpu backend): a live
-multiplayer game in a slot.
-- `state` is the game's state as the backend returns it (`bytes`: the rules version, then the
-  serialized game). `account` is your account id as text. `load` returns your player id and the
-  index to send your next command with.
-- The slot plays (status 1) only while you are to move, with your own view and legal moves, as
-  in a game the engine started. While another player is to move it is empty (status 0).
-- `command(slot, index)` is the legal move `index` as the bytes to send. It raises if the slot
-  is not playing or the index is out of range.
-- `load` raises for a state it does not read: another rules version or board side than the
-  batch's, a state over 4 MiB, an account id that is not 32 hex digits or has no seat, a
-  state saved in the middle of a command, or a field it does not read (it names it). A state
-  it reads but cannot play refuses the slot (status 4; `reason` says why). Load each new state
-  again; do not `step` a loaded slot and expect the backend to agree.
+**Search: copies, snapshots, states and views.** Both backends; on the gpu backend copies and
+snapshots stay in device memory.
+- `copy_slots(dst, src)`: slot `dst[i]` becomes a copy of slot `src[i]` (game, status, legal
+  moves, view). Every source is read as it was before the call, so swaps and rotations work;
+  a destination named twice raises. `clone_slot(src, dst)` copies one slot into each of `dst`.
+  A copy plays exactly as its source under the same moves, and stepping it never changes the
+  source.
+- `snapshot(slots)` saves those slots (a `Snapshot`, `len()` slots); `restore(snapshot,
+  slots=None, which=None)` writes them back, by default into the slots they came from, or
+  saved slot `which[i]` into `slots[i]`. Only into the batch that made it.
+- `export_state(slot)` is the slot's game as JSON text (None for an empty slot);
+  `load_state(slot, state)` puts such a state (text or bytes) into a slot, where it plays on as
+  the game it came from. The board must be the batch's size.
+- `load_view(slot, src, fill=None)` puts into `slot` a shadow game built from what the player to
+  move in `src` sees (its view, legal moves and embassies), with `fill` a belief for what the
+  view hides: a dict, every key optional: `seed`, `stars` {seat: n}, `techs` {seat: [ids]},
+  `tiles` (size*size rows of terrain, climate, resource, improvement, level, owner,
+  capital_of, road, effects), `units` (rows of tile, kind, owner, health in tenths or 0 for
+  full, veteran, effects), `health` {tile: tenths}, `peace_offered`, `dead`, `decisions`.
+  Unexplored tiles default to ocean and other players to 0 stars and their starting techs. The
+  shadow's legal moves equal `src`'s wherever they read only what the view shows and the fill
+  states: always for a fully explored board, and about 96 % of Arena decisions under fog
+  with the default fill (a bridge's far bank and hidden units next to explored tiles are the
+  misses).
 
 ```python
-batch = engine_fast.Batch(games=1, size=11)
-
-def decide(game_id, state):                  # the bot function of polybots-client
-    seat, index = batch.load(0, state, MY_ACCOUNT_ID)
-    if batch.status()[0] != 1:
-        return None                          # not my turn, or the game is over
-    offsets, moves = batch.moves()
-    tiles, scalars, players, tech = batch.views()
-    choice = 0                               # your policy: an index into moves
-    return batch.command(0, choice), index
+batch.clone_slot(0, np.arange(1, 64))       # 63 copies of a search root
+snap = batch.snapshot([0])
+...                                         # play the copies out
+batch.restore(snap, slots=[1], which=[0])   # slot 1 back to the root
+batch.load_view(2, 0, fill={"stars": {2: 5}})   # a shadow of slot 0's player's view
 ```
 
 **`winner()`**: int32 per slot, the winner's player id of an ended game, 0 otherwise.

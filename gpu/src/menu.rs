@@ -23,7 +23,9 @@ pub fn menu_size(cap: usize) -> Result<usize, String> {
         .map(|c| unsafe { ef_twin_menu_size(c) })
         .unwrap_or(-1);
     usize::try_from(bytes).map_err(|_| {
-        format!("a legal-row capacity is a power of two from {MIN_ROWS} to {MAX_ROWS_LIMIT}, not {cap}")
+        format!(
+            "a legal-row capacity is a power of two from {MIN_ROWS} to {MAX_ROWS_LIMIT}, not {cap}"
+        )
     })
 }
 

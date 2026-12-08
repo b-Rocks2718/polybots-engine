@@ -337,7 +337,11 @@ fn play(config: &Config, decisions: usize, t: &Tables, tallies: &mut [Tally; 6])
         tribes: config.tribes.clone(),
         action_limit: config.action_limit,
     };
-    assert_eq!(ViewConfig::of(&g).as_ref(), Some(&vc), "the state's own conditions");
+    assert_eq!(
+        ViewConfig::of(&g).as_ref(),
+        Some(&vc),
+        "the state's own conditions"
+    );
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ config.seed as u64);
     for _ in 0..decisions {
         if engine_fast::queries::winner(&g).unwrap().is_some() {

@@ -19,7 +19,9 @@ fn config(k: usize) -> Config {
         size: [8, 11, 16][k % 3],
         map: 1 + (k % 6) as i32,
         mode: 4,
-        tribes: (0..seats).map(|s| [2, 3, 5, 7, 9, 12][(k + s) % 6]).collect(),
+        tribes: (0..seats)
+            .map(|s| [2, 3, 5, 7, 9, 12][(k + s) % 6])
+            .collect(),
         action_limit: 400,
     }
 }
@@ -67,7 +69,11 @@ fn same_slot(x: &Batch, a: usize, y: &Batch, b: usize, at: &str) {
     assert_eq!(x.winner(a), y.winner(b), "{at}: winner");
     assert_eq!(x.moves(a), y.moves(b), "{at}: rows");
     assert_eq!(x.view(a), y.view(b), "{at}: view");
-    assert_eq!(x.other_view(a).unwrap(), y.other_view(b).unwrap(), "{at}: other view");
+    assert_eq!(
+        x.other_view(a).unwrap(),
+        y.other_view(b).unwrap(),
+        "{at}: other view"
+    );
     assert_eq!(x.game(a), y.game(b), "{at}: state");
     assert_eq!(digest(x, a), digest(y, b), "{at}: digest");
 }
@@ -109,7 +115,6 @@ fn a_cloned_slot_plays_as_its_source_and_never_changes_it() {
             same_slot(&b, 0, &b, k, &format!("root {root}, copy {k}"));
         }
         // the copies and the root take the same moves: identical to the end
-        let before = b.export_state(0);
         for step in 0..150 {
             let m0 = moves(&b, &mut rng)[0];
             let m = vec![m0; 32];
@@ -129,10 +134,13 @@ fn a_cloned_slot_plays_as_its_source_and_never_changes_it() {
             let mut m = vec![SKIP; 32];
             m[5] = moves(&b, &mut rng)[5];
             b.step(&m, &mut applied).unwrap();
-            assert_eq!(b.export_state(0), root_state, "root {root}: the source changed");
+            assert_eq!(
+                b.export_state(0),
+                root_state,
+                "root {root}: the source changed"
+            );
         }
         same_slot(&b, 0, &c, 0, &format!("root {root}: the untouched root"));
-        let _ = before;
     }
 }
 
@@ -181,13 +189,12 @@ fn a_restored_snapshot_replays_bit_for_bit() {
         for (k, snap) in snaps.iter().enumerate() {
             b.restore(k, snap).unwrap();
         }
-        for k in 0..n {
-            assert_eq!(digest(&b, k), start[k], "round {round}, slot {k}: restored");
+        for (k, want) in start.iter().enumerate() {
+            assert_eq!(&digest(&b, k), want, "round {round}, slot {k}: restored");
         }
         for (step, m) in taken.iter().enumerate() {
             b.step(m, &mut applied).unwrap();
-            for k in 0..n {
-                let want = &seen[step][k];
+            for (k, want) in seen[step].iter().enumerate() {
                 let got = (digest(&b, k), b.moves(k).to_vec(), b.status(k), b.winner(k));
                 assert_eq!(&got, want, "round {round}, step {step}, slot {k}: replay");
             }
@@ -243,7 +250,10 @@ fn known_fill(g: &engine_fast::state::Game) -> Fill {
         .iter()
         .filter(|p| p.action.id != viewer && p.action.id != 255);
     Fill {
-        stars: others.clone().map(|p| (p.action.id, p.action.currency)).collect(),
+        stars: others
+            .clone()
+            .map(|p| (p.action.id, p.action.currency))
+            .collect(),
         techs: others
             .clone()
             .map(|p| (p.action.id, p.available_tech.to_vec()))
@@ -305,7 +315,10 @@ fn a_shadow_of_a_seats_view_offers_its_legal_list() {
         }
     }
     assert!(checked > 50, "{checked} decisions checked");
-    assert!(exact_fogged * 10 >= checked * 8, "{exact_fogged} of {checked} fogged lists exact");
+    assert!(
+        exact_fogged * 10 >= checked * 8,
+        "{exact_fogged} of {checked} fogged lists exact"
+    );
     eprintln!("{exact_fogged} of {checked} fogged lists exact");
     // refused: an empty source, a slot out of range; nothing changes
     let mut e = Batch::new(CATALOG, 2, 1).unwrap();

@@ -15,8 +15,7 @@
 - **Python or Rust.** A Python package (`engine_fast`, numpy arrays) on top of Rust crates.
 - **The rules come with it.** The rules are in the engine's own format
   (`rules/rules-124.json`), and the Python package carries them, so no copy of the game is
-  needed: it runs as it is, also for players who have the game only on a phone or tablet. The
-  game's own rule data from a desktop copy works too (see [Rule data](#rule-data)).
+  needed: it runs as it is, also for players who have the game only on a phone or tablet.
 
 ## Contents
 
@@ -130,21 +129,9 @@ from the game's own rule data and give the engine the same tables. The Python pa
 this file, and the Rust tests and benchmarks read it at build time. `Tables::compile` in
 `src/tables.rs` reads it, and its types document every field.
 
-The game's own rule data works too, if you have a desktop copy of the game. You do not need
-it. Copy it out once:
-
-    python3 -m pip install UnityPy==1.25.4
-    python3 tools/extract_rules.py "<the game's install folder>" rules.json
-    export ENGINE_FAST_RULES="$PWD/rules.json"
-
-- `tools/extract_rules.py` reads the game's `data.unity3d` (in the Mac and Linux installs) and
-  does not start or change the game. It refuses rule data of any other version.
-- UnityPy is needed by this tool only, not by the engine or the package.
-- The Python package reads the file `ENGINE_FAST_RULES` names, or `Batch(..., rules=path)`, in
-  place of the file it carries. It takes a file in the engine's format as it is, and the game's
-  own data only when its SHA-256 is that of rules version 124. Both give the same games.
-- A new game's state names the rule file it was made with and its SHA-256 (`game.rules`). Made
-  from the game's own data, it carries that text instead (`game.catalog_json`).
+Another rule file in the same format can be named instead: the Python package reads the file
+`ENGINE_FAST_RULES` names, or `Batch(..., rules=path)`, in place of the file it carries. A new
+game's state names the rule file it was made with and its SHA-256 (`game.rules`).
 
 ## Where things are
 
@@ -159,7 +146,6 @@ it. Copy it out once:
 | `gpu/kernel/` | the rules in C, built for the host and for CUDA |
 | `python/` | the Python package `engine_fast` (built with maturin) |
 | `rules/` | the rule data, in the engine's own format |
-| `tools/extract_rules.py` | copies the game's own rule data out of an installed game (optional) |
 | `wheels/` | built Python packages: `macos/` (arm64) and `cuda/` (Linux x86_64, `sm_86`); the other platforms' are the release's |
 | `.github/workflows/wheels.yml` | builds the Windows, Linux (manylinux) and Intel macOS wheels and tests each on a clean machine; run it from the Actions tab |
 
@@ -168,8 +154,7 @@ it. Copy it out once:
 ## Build and test
 
 Rust 1.92 or later; Python 3.11 or later with numpy 2.1 or later. The tests use
-`rules/rules-124.json`; the Python tests also play on the game's own data where
-`ENGINE_FAST_RULES` names it.
+`rules/rules-124.json`.
 
     cargo test --release                                   # the engine
     cargo test --release --manifest-path batch/Cargo.toml  # the batch against single games

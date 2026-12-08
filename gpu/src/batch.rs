@@ -763,7 +763,10 @@ impl GpuBatch {
             return Err("the source slot holds no game in play".into());
         }
         let game = self.game(src)?.ok_or("the source slot holds no game")?;
-        let view = self.view(src)?.ok_or("the source slot has no view")?.clone();
+        let view = self
+            .view(src)?
+            .ok_or("the source slot has no view")?
+            .clone();
         let moves = self.moves(src).to_vec();
         let config = ViewConfig::of(&game).ok_or("the source game records no conditions")?;
         let embassies = from_view::embassies(&game, &view);
@@ -857,7 +860,10 @@ impl GpuBatch {
         }
         self.device.copy_slots(&sources, &dst, &which)?;
         // the host's copies of the slots follow: current, or stale with the device's
-        let copies: Vec<Slot> = pairs.iter().map(|&(_, src)| self.slots[src].clone()).collect();
+        let copies: Vec<Slot> = pairs
+            .iter()
+            .map(|&(_, src)| self.slots[src].clone())
+            .collect();
         for (&(d, _), copy) in pairs.iter().zip(copies) {
             self.slots[d] = copy;
         }

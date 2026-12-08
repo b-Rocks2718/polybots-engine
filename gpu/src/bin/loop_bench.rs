@@ -21,6 +21,8 @@
 //! before that; every window line names its variant. A key a variant leaves out is set to 0.
 //! Calls past the last whole window are counted in the totals but get no window line.
 //! LOOP_BENCH_ROWS=1 adds each window's mean legal-list length (read after its times).
+//! LOOP_BENCH_MAX_ROWS=N makes the batch with room for N legal rows per slot (`with_rows`;
+//! default 2048).
 //!
 //! The trained mix (MODES 3) restarts like the resets mode, but each game's limit is drawn from
 //! LOOP_BENCH_CAPS ("CAP:WEIGHT,..."; default TRAINED_CAPS), so the batch's decision ages match
@@ -388,7 +390,12 @@ fn main() {
             _ => Outputs::default(),
         };
         let free_before = engine_fast_gpu::device::memory().unwrap().0;
-        let mut b = GpuBatch::with_outputs(CATALOG, games, workers, size, wanted).unwrap();
+        // LOOP_BENCH_MAX_ROWS: a legal-list capacity other than the default (`with_rows`)
+        let max_rows = std::env::var("LOOP_BENCH_MAX_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(engine_fast_gpu::menu::DEFAULT_ROWS);
+        let mut b = GpuBatch::with_rows(CATALOG, games, workers, size, wanted, max_rows).unwrap();
         let mut seed = 1;
         let starts: Vec<(usize, Config)> = (0..games)
             .map(|k| {
@@ -510,7 +517,7 @@ fn main() {
                 "step_decisions_per_second": decisions as f64 / step_s,
                 "step_seconds": step_s, "policy_seconds": policy_s, "reset_seconds": reset_s,
                 "bytes_to_device": traffic.0 - traffic_before.0, "bytes_to_host": traffic.1 - traffic_before.1,
-                "action_limit": if trained { serde_json::json!(caps) } else { serde_json::json!(limit) }, "batch_device_bytes": batch_bytes,
+                "action_limit": if trained { serde_json::json!(caps) } else { serde_json::json!(limit) }, "batch_device_bytes": batch_bytes, "max_rows": max_rows,
                 "device_total_bytes": engine_fast_gpu::device::memory().unwrap().1,
                 "includes": "on-device random policy, step, legal list and view per slot, status word; with_resets adds CPU restarts and uploads of finished slots"})
         );

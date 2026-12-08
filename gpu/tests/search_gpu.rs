@@ -23,7 +23,9 @@ fn config(k: usize, size: i32) -> Config {
         size,
         map: 1 + (k % 6) as i32,
         mode: 4,
-        tribes: (0..seats).map(|s| [2, 3, 5, 7, 9, 12][(k + s) % 6]).collect(),
+        tribes: (0..seats)
+            .map(|s| [2, 3, 5, 7, 9, 12][(k + s) % 6])
+            .collect(),
         action_limit: 600,
     }
 }
@@ -62,7 +64,12 @@ fn compare(cpu: &Batch, gpu: &mut GpuBatch, at: &str, states: bool) {
     gpu.sync().unwrap();
     for k in 0..cpu.len() {
         let s = cpu.status(k);
-        assert_eq!(gpu.status(k), s, "{at}, slot {k}: status ({})", gpu.reason(k));
+        assert_eq!(
+            gpu.status(k),
+            s,
+            "{at}, slot {k}: status ({})",
+            gpu.reason(k)
+        );
         if s != Status::Failed {
             assert_eq!(gpu.reason(k), cpu.reason(k), "{at}, slot {k}: reason");
         }
@@ -255,7 +262,13 @@ fn a_restored_snapshot_replays_bit_for_bit_on_the_device() {
         step(&mut cpu, &mut gpu, &m, &format!("branch {s}"));
         seen.push(
             (0..n)
-                .map(|k| (gpu.status(k), gpu.moves(k).to_vec(), gpu.view(k).unwrap().cloned()))
+                .map(|k| {
+                    (
+                        gpu.status(k),
+                        gpu.moves(k).to_vec(),
+                        gpu.view(k).unwrap().cloned(),
+                    )
+                })
                 .collect::<Vec<_>>(),
         );
         taken.push(m);
@@ -267,12 +280,20 @@ fn a_restored_snapshot_replays_bit_for_bit_on_the_device() {
         }
         compare(&cpu, &mut gpu, &format!("round {round}: restored"), true);
         for (k, want) in before.iter().enumerate() {
-            assert_eq!(&gpu.game(k).unwrap(), want, "round {round}, slot {k}: state");
+            assert_eq!(
+                &gpu.game(k).unwrap(),
+                want,
+                "round {round}, slot {k}: state"
+            );
         }
         for (s, m) in taken.iter().enumerate() {
             step(&mut cpu, &mut gpu, m, &format!("round {round}, replay {s}"));
             for k in 0..n {
-                let got = (gpu.status(k), gpu.moves(k).to_vec(), gpu.view(k).unwrap().cloned());
+                let got = (
+                    gpu.status(k),
+                    gpu.moves(k).to_vec(),
+                    gpu.view(k).unwrap().cloned(),
+                );
                 assert!(got == seen[s][k], "round {round}, replay {s}, slot {k}");
             }
         }
@@ -299,7 +320,9 @@ fn a_loaded_state_plays_on_the_device_as_on_the_cpu() {
     let mut cpu = Batch::new(CATALOG, n, 4).unwrap();
     let mut gpu = GpuBatch::with_outputs(CATALOG, n, 4, 16, Outputs::all()).unwrap();
     for k in 0..n {
-        let Some(state) = src.export_state(k) else { continue };
+        let Some(state) = src.export_state(k) else {
+            continue;
+        };
         let text = serde_json::to_string(&state).unwrap();
         let state: serde_json::Value = serde_json::from_str(&text).unwrap();
         cpu.load_state(k, &state).unwrap();
@@ -313,7 +336,10 @@ fn a_loaded_state_plays_on_the_device_as_on_the_cpu() {
                 device::canonical(&engine_fast::state::Game::import(&a).unwrap()).unwrap(),
                 device::canonical(&engine_fast::state::Game::import(&b).unwrap()).unwrap(),
             );
-            assert!(a.tiles == b.tiles && a.units == b.units && a.players == b.players, "slot {k}");
+            assert!(
+                a.tiles == b.tiles && a.units == b.units && a.players == b.players,
+                "slot {k}"
+            );
         }
     }
     let mut rng = Rng(8);
@@ -394,14 +420,23 @@ fn a_list_past_its_capacity_stops_its_game_alone() {
         small.step(&m, &mut b).unwrap();
         for k in 0..n {
             if small.status(k) == Status::Failed {
-                assert!(small.reason(k).contains("legal list is full"), "{}", small.reason(k));
-                assert!(cpu.moves(k).len() > 128, "step {s}, slot {k}: stopped early");
+                assert!(
+                    small.reason(k).contains("legal list is full"),
+                    "{}",
+                    small.reason(k)
+                );
+                assert!(
+                    cpu.moves(k).len() > 128,
+                    "step {s}, slot {k}: stopped early"
+                );
                 continue;
             }
             longest = longest.max(cpu.moves(k).len());
             assert_eq!(small.moves(k), cpu.moves(k), "step {s}, slot {k}");
         }
-        full = (0..n).filter(|&k| small.status(k) == Status::Failed).count();
+        full = (0..n)
+            .filter(|&k| small.status(k) == Status::Failed)
+            .count();
     }
     println!("{full} of {n} games outgrew 128 rows; the longest list kept: {longest}");
     assert!(full > 0, "no list outgrew 128 rows");

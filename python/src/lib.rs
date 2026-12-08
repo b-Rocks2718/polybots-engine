@@ -184,14 +184,27 @@ fn fill_of(d: Option<&Bound<'_, pyo3::types::PyDict>>, tiles: usize) -> PyResult
         let key: String = k.extract()?;
         match key.as_str() {
             "seed" => f.seed = Some(v.extract()?),
-            "stars" => f.stars = v.extract::<std::collections::BTreeMap<i32, i32>>()?.into_iter().collect(),
-            "techs" => f.techs = v.extract::<std::collections::BTreeMap<i32, Vec<i32>>>()?.into_iter().collect(),
+            "stars" => {
+                f.stars = v
+                    .extract::<std::collections::BTreeMap<i32, i32>>()?
+                    .into_iter()
+                    .collect()
+            }
+            "techs" => {
+                f.techs = v
+                    .extract::<std::collections::BTreeMap<i32, Vec<i32>>>()?
+                    .into_iter()
+                    .collect()
+            }
             "tiles" => {
-                let rows: Vec<Vec<i64>> = v.call_method0("tolist").unwrap_or(v.clone()).extract()?;
+                let rows: Vec<Vec<i64>> =
+                    v.call_method0("tolist").unwrap_or(v.clone()).extract()?;
                 if rows.len() != tiles || rows.iter().any(|r| r.len() != 9) {
                     return Err(refuse(format!("fill tiles: {tiles} rows of nine")));
                 }
-                let n = |x: i64| i32::try_from(x).map_err(|_| refuse("fill tiles: a value out of range".into()));
+                let n = |x: i64| {
+                    i32::try_from(x).map_err(|_| refuse("fill tiles: a value out of range".into()))
+                };
                 f.tiles = Some(
                     rows.iter()
                         .map(|r| {
@@ -204,15 +217,19 @@ fn fill_of(d: Option<&Bound<'_, pyo3::types::PyDict>>, tiles: usize) -> PyResult
                                 owner: n(r[5])?,
                                 capital_of: n(r[6])?,
                                 road: r[7] != 0,
-                                effects: i16::try_from(r[8]).map_err(|_| refuse("fill tiles: effects bits".into()))?,
+                                effects: i16::try_from(r[8])
+                                    .map_err(|_| refuse("fill tiles: effects bits".into()))?,
                             })
                         })
                         .collect::<PyResult<_>>()?,
                 );
             }
             "units" => {
-                let rows: Vec<Vec<i64>> = v.call_method0("tolist").unwrap_or(v.clone()).extract()?;
-                let n = |x: i64| i32::try_from(x).map_err(|_| refuse("fill units: a value out of range".into()));
+                let rows: Vec<Vec<i64>> =
+                    v.call_method0("tolist").unwrap_or(v.clone()).extract()?;
+                let n = |x: i64| {
+                    i32::try_from(x).map_err(|_| refuse("fill units: a value out of range".into()))
+                };
                 f.units = rows
                     .iter()
                     .map(|r| {
@@ -221,17 +238,24 @@ fn fill_of(d: Option<&Bound<'_, pyo3::types::PyDict>>, tiles: usize) -> PyResult
                         }
                         let tile = usize::try_from(r[0]).ok().filter(|&t| t < tiles);
                         Ok(UnitFill {
-                            tile: tile.ok_or_else(|| refuse("fill units: a tile off the board".into()))?,
+                            tile: tile
+                                .ok_or_else(|| refuse("fill units: a tile off the board".into()))?,
                             kind: n(r[1])?,
                             owner: n(r[2])?,
                             health: n(r[3])?,
                             veteran: r[4] != 0,
-                            effects: i16::try_from(r[5]).map_err(|_| refuse("fill units: effects bits".into()))?,
+                            effects: i16::try_from(r[5])
+                                .map_err(|_| refuse("fill units: effects bits".into()))?,
                         })
                     })
                     .collect::<PyResult<_>>()?;
             }
-            "health" => f.health = v.extract::<std::collections::BTreeMap<usize, i32>>()?.into_iter().collect(),
+            "health" => {
+                f.health = v
+                    .extract::<std::collections::BTreeMap<usize, i32>>()?
+                    .into_iter()
+                    .collect()
+            }
             "peace_offered" => f.peace_offered = v.extract()?,
             "dead" => f.dead = v.extract()?,
             "decisions" => f.decisions = Some(v.extract()?),
@@ -859,7 +883,8 @@ impl Batch {
         }
         let pairs: Vec<(usize, usize)> = dst.into_iter().zip(src).collect();
         let inner = &mut self.inner;
-        py.allow_threads(|| inner.copy_slots(&pairs)).map_err(refuse)
+        py.allow_threads(|| inner.copy_slots(&pairs))
+            .map_err(refuse)
     }
 
     /// Copy slot `src` into every slot of `dst` (`copy_slots` with one source): one root game
@@ -874,9 +899,11 @@ impl Batch {
         if src >= n {
             return Err(refuse(format!("slot {src} out of range")));
         }
-        let pairs: Vec<(usize, usize)> = slot_list(&dst, n)?.into_iter().map(|d| (d, src)).collect();
+        let pairs: Vec<(usize, usize)> =
+            slot_list(&dst, n)?.into_iter().map(|d| (d, src)).collect();
         let inner = &mut self.inner;
-        py.allow_threads(|| inner.copy_slots(&pairs)).map_err(refuse)
+        py.allow_threads(|| inner.copy_slots(&pairs))
+            .map_err(refuse)
     }
 
     /// Save `slots` (repeats allowed) as they stand: their games, statuses, legal moves, views
@@ -969,7 +996,12 @@ impl Batch {
     /// replacing what was there: it plays from that state on as a game started there would.
     /// The board must be the batch's size; a game the engine cannot continue refuses the slot
     /// (status 4), as in `reset`.
-    fn load_state(&mut self, py: Python<'_>, slot: usize, state: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn load_state(
+        &mut self,
+        py: Python<'_>,
+        slot: usize,
+        state: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         if slot >= self.inner.len() {
             return Err(refuse(format!("slot {slot} out of range")));
         }
