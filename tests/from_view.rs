@@ -540,3 +540,320 @@ fn a_shadow_rebuilds_the_legal_list_of_arena_games() {
     assert_eq!(full.exact, full.decisions);
     assert_eq!(oracle.exact, oracle.decisions);
 }
+
+fn base_view_game(t: &Tables) -> (Game, ViewConfig, View) {
+    let config = Config {
+        rules: 124,
+        seed: 42,
+        size: 11,
+        map: 2,
+        mode: 4,
+        tribes: vec![17, 2],
+        action_limit: 500,
+    };
+    let g = reset(&config, CATALOG, t).unwrap();
+    let vc = ViewConfig::of(&g).unwrap();
+    let mut v = View::default();
+    view::write(&g, t, 1, &mut v).unwrap();
+    (g, vc, v)
+}
+
+#[test]
+fn pending_choice_and_ineligible_tiles_do_not_corrupt_inferred_state() {
+    let t = Tables::compile(CATALOG).unwrap();
+    let (_g, vc, mut v) = base_view_game(&t);
+    let n = (v.width as usize) * (v.height as usize);
+    let set_plane = |v: &mut View, name: &str, tile: usize, val: i16| {
+        let p = view::plane(name).unwrap();
+        v.tiles[p * n + tile] = val;
+    };
+    let explored_p = view::plane("explored").unwrap();
+    let exp: Vec<usize> = (0..n)
+        .filter(|&i| v.tiles[explored_p * n + i] == 1 && i != v.start_tile as usize)
+        .collect();
+    assert!(exp.len() >= 5);
+    let farm_tile = exp[0];
+    let ruin_tile = exp[1];
+    let bridge_tile = exp[2];
+    let hostile_farm_tile = exp[3];
+    let doomux_tile = exp[4];
+
+    v.turn = 5;
+    // Give viewer Recycling (36: decompose) and Shields (7: peacetreaty)
+    for tech in [7i16, 36] {
+        if !v.tech.contains(&tech) {
+            v.tech.push(tech);
+        }
+    }
+    // Meet seat 2 (neutral, not at peace)
+    if !v.players.iter().any(|p| p.seat == 2) {
+        v.players.push(view::PlayerView {
+            seat: 2,
+            tribe: 2,
+            relation: 0,
+            score: 500,
+        });
+    }
+    // Viewer farm (eligible to decompose on a normal turn)
+    set_plane(&mut v, "owner", farm_tile, 1);
+    set_plane(&mut v, "improvement", farm_tile, 5);
+    set_plane(&mut v, "unit_kind", farm_tile, 0);
+    // Viewer Ruin (non-destroyable kind 2)
+    set_plane(&mut v, "owner", ruin_tile, 1);
+    set_plane(&mut v, "improvement", ruin_tile, 2);
+    set_plane(&mut v, "unit_kind", ruin_tile, 0);
+    let start_tile = v.start_tile;
+    // Viewer Bridge (48) occupied by own unit
+    set_plane(&mut v, "owner", bridge_tile, 1);
+    set_plane(&mut v, "improvement", bridge_tile, 48);
+    set_plane(&mut v, "unit_kind", bridge_tile, 2);
+    set_plane(&mut v, "unit_owner", bridge_tile, 1);
+    set_plane(&mut v, "unit_health", bridge_tile, 10);
+    set_plane(&mut v, "unit_effects", bridge_tile, 0);
+    set_plane(&mut v, "unit_passenger", bridge_tile, 0);
+    set_plane(&mut v, "unit_veteran", bridge_tile, 0);
+    set_plane(&mut v, "unit_moved", bridge_tile, 0);
+    set_plane(&mut v, "unit_attacked", bridge_tile, 0);
+    set_plane(&mut v, "unit_kills", bridge_tile, 0);
+    set_plane(&mut v, "unit_home", bridge_tile, start_tile);
+    // Viewer farm occupied by hostile enemy unit
+    set_plane(&mut v, "owner", hostile_farm_tile, 1);
+    set_plane(&mut v, "improvement", hostile_farm_tile, 5);
+    set_plane(&mut v, "unit_kind", hostile_farm_tile, 2);
+    set_plane(&mut v, "unit_owner", hostile_farm_tile, 2);
+    set_plane(&mut v, "unit_health", hostile_farm_tile, 10);
+    // Viewer Doomux (29: explode)
+    set_plane(&mut v, "unit_kind", doomux_tile, 29);
+    set_plane(&mut v, "unit_owner", doomux_tile, 1);
+    set_plane(&mut v, "unit_health", doomux_tile, 20);
+    set_plane(&mut v, "unit_effects", doomux_tile, 0);
+    set_plane(&mut v, "unit_passenger", doomux_tile, 0);
+    set_plane(&mut v, "unit_veteran", doomux_tile, 0);
+    set_plane(&mut v, "unit_moved", doomux_tile, 0);
+    set_plane(&mut v, "unit_attacked", doomux_tile, 0);
+    set_plane(&mut v, "unit_kills", doomux_tile, 0);
+    set_plane(&mut v, "unit_home", doomux_tile, start_tile);
+
+    // 1. Pending CityReward choice: legal list has ONLY K_CITY_REWARD (11), so absence of
+    // Decompose / Explode / PeaceTreaty must NOT mark DECOMPOSING, created_turn==turn, or
+    // bogus peace offers.
+    let pending = [[11, -1, i32::from(v.start_tile), 2, -1, -1]];
+    let extras_pending = Extras {
+        moves: Some(&pending),
+        embassies: &[],
+    };
+    let s_pending =
+        Game::from_view(&v, &vc, &extras_pending, &Fill::default(), CATALOG, &t).unwrap();
+    assert!(
+        !s_pending.tiles[farm_tile]
+            .improvement
+            .unwrap()
+            .effects
+            .contains(&0),
+        "pending choice must not mark farm DECOMPOSING"
+    );
+    let doomux_node = s_pending.tiles[doomux_tile].unit.unwrap() as usize;
+    assert_eq!(
+        s_pending.units[doomux_node].created_turn,
+        v.turn - 1,
+        "pending choice must not infer Explode unit was trained this turn"
+    );
+    let opp = s_pending.player(2).unwrap();
+    assert!(
+        opp.messages.is_empty(),
+        "pending choice must not infer bogus peace offer message"
+    );
+
+    // 2. Normal turn with EndTurn only (no Decompose row): farm DOES get DECOMPOSING, while
+    // Ruin, unit-occupied Bridge, and hostile-occupied farm must NOT get DECOMPOSING.
+    let normal = [[18, -1, -1, -1, -1, -1]];
+    let extras_normal = Extras {
+        moves: Some(&normal),
+        embassies: &[],
+    };
+    let s_normal = Game::from_view(&v, &vc, &extras_normal, &Fill::default(), CATALOG, &t).unwrap();
+    assert!(
+        s_normal.tiles[farm_tile]
+            .improvement
+            .unwrap()
+            .effects
+            .contains(&0),
+        "eligible viewer farm missing K_DECOMPOSE on normal turn should be DECOMPOSING"
+    );
+    for (label, tile) in [
+        ("ruin", ruin_tile),
+        ("occupied bridge", bridge_tile),
+        ("hostile-occupied farm", hostile_farm_tile),
+    ] {
+        assert!(
+            !s_normal.tiles[tile]
+                .improvement
+                .unwrap()
+                .effects
+                .contains(&0),
+            "{label} must not be marked DECOMPOSING"
+        );
+    }
+}
+
+#[test]
+fn opponent_city_count_is_populated_and_hidden_city_avoids_fog_edge() {
+    let t = Tables::compile(CATALOG).unwrap();
+    let (_g, vc, v) = base_view_game(&t);
+    let w = i32::from(v.width);
+    let h = i32::from(v.height);
+    let n = (w * h) as usize;
+    let explored_p = view::plane("explored").unwrap();
+
+    // Fogged view: seat 2 is alive and hidden, so lost_capitals places a hidden city.
+    let s = Game::from_view(&v, &vc, &Extras::default(), &Fill::default(), CATALOG, &t).unwrap();
+    assert_eq!(s.player(1).unwrap().cities, 1);
+    assert_eq!(s.player(2).unwrap().cities, 1);
+    let cap = s.player(2).unwrap().start_tile;
+    assert!(cap.x >= 0 && cap.y >= 0);
+    // Placed hidden capital must not be adjacent to any explored tile (when interior fog exists)
+    let adj_explored = (-1..=1).any(|dy| {
+        (-1..=1).any(|dx| {
+            let (nx, ny) = (cap.x + dx, cap.y + dy);
+            (0..w).contains(&nx)
+                && (0..h).contains(&ny)
+                && v.tiles[explored_p * n + (ny * w + nx) as usize] == 1
+        })
+    });
+    assert!(
+        !adj_explored,
+        "hidden opponent capital at {cap:?} should prefer a tile not adjacent to explored tiles"
+    );
+
+    // Dead opponent in fill.dead -> 0 cities.
+    let dead_fill = Fill {
+        dead: vec![2],
+        ..Fill::default()
+    };
+    let s_dead = Game::from_view(&v, &vc, &Extras::default(), &dead_fill, CATALOG, &t).unwrap();
+    assert_eq!(s_dead.player(2).unwrap().cities, 0);
+}
+
+#[test]
+fn malformed_view_and_fill_return_err_not_panic() {
+    let t = Tables::compile(CATALOG).unwrap();
+    let (_g, vc, v) = base_view_game(&t);
+    let n = (v.width as usize) * (v.height as usize);
+    let explored_p = view::plane("explored").unwrap();
+    let unexp = (0..n).find(|&i| v.tiles[explored_p * n + i] == 0).unwrap();
+
+    // Wrong fill.tiles length
+    let f = Fill {
+        tiles: Some(vec![TileFill::default(); 3]),
+        ..Fill::default()
+    };
+    assert!(Game::from_view(&v, &vc, &Extras::default(), &f, CATALOG, &t).is_err());
+
+    // Mangrove terrain in fill.tiles
+    let mut ft = vec![
+        TileFill {
+            terrain: 2,
+            ..TileFill::default()
+        };
+        n
+    ];
+    ft[unexp].terrain = 8;
+    let f = Fill {
+        tiles: Some(ft.clone()),
+        ..Fill::default()
+    };
+    assert!(Game::from_view(&v, &vc, &Extras::default(), &f, CATALOG, &t).is_err());
+
+    // Unknown resource & unknown improvement in fill.tiles
+    ft[unexp].terrain = 3;
+    ft[unexp].resource = 999;
+    let f = Fill {
+        tiles: Some(ft.clone()),
+        ..Fill::default()
+    };
+    assert!(Game::from_view(&v, &vc, &Extras::default(), &f, CATALOG, &t).is_err());
+    ft[unexp].resource = 0;
+    ft[unexp].improvement = 999;
+    let f = Fill {
+        tiles: Some(ft),
+        ..Fill::default()
+    };
+    assert!(Game::from_view(&v, &vc, &Extras::default(), &f, CATALOG, &t).is_err());
+
+    // Invalid fill.units kind (even when health > 0) and invalid owner
+    let f = Fill {
+        units: vec![UnitFill {
+            tile: unexp,
+            kind: 999,
+            owner: 2,
+            health: 100,
+            veteran: false,
+            effects: 0,
+        }],
+        ..Fill::default()
+    };
+    assert!(Game::from_view(&v, &vc, &Extras::default(), &f, CATALOG, &t).is_err());
+    let f = Fill {
+        units: vec![UnitFill {
+            tile: unexp,
+            kind: 2,
+            owner: 99,
+            health: 100,
+            veteran: false,
+            effects: 0,
+        }],
+        ..Fill::default()
+    };
+    assert!(Game::from_view(&v, &vc, &Extras::default(), &f, CATALOG, &t).is_err());
+
+    // Unknown tech in fill.techs
+    let f = Fill {
+        techs: vec![(2, vec![999])],
+        ..Fill::default()
+    };
+    assert!(Game::from_view(&v, &vc, &Extras::default(), &f, CATALOG, &t).is_err());
+
+    // decisions > action_limit
+    let f = Fill {
+        decisions: Some(u64::from(vc.action_limit) + 1),
+        ..Fill::default()
+    };
+    assert!(Game::from_view(&v, &vc, &Extras::default(), &f, CATALOG, &t).is_err());
+
+    // Duplicate peace_offered does not overflow Inline<Message, 5>
+    let f = Fill {
+        peace_offered: vec![2; 10],
+        ..Fill::default()
+    };
+    let s = Game::from_view(&v, &vc, &Extras::default(), &f, CATALOG, &t).unwrap();
+    assert_eq!(s.player(2).unwrap().messages.len(), 1);
+
+    // Out-of-bounds lighthouse tile
+    let mut bad = v.clone();
+    bad.lighthouses.push(view::LighthouseView {
+        tile: -1,
+        explorers: [1, 0, 0, 0, 0],
+    });
+    assert!(Game::from_view(&bad, &vc, &Extras::default(), &Fill::default(), CATALOG, &t).is_err());
+
+    // Out-of-range task kind
+    let mut bad = v.clone();
+    bad.tasks.push(view::TaskView {
+        kind: 99,
+        completed: false,
+        counter: 0,
+    });
+    assert!(Game::from_view(&bad, &vc, &Extras::default(), &Fill::default(), CATALOG, &t).is_err());
+
+    // >5 tile effect bits set -> Err instead of Inline::push panic
+    let mut bad = v.clone();
+    let fx_p = view::plane("effects").unwrap();
+    bad.tiles[fx_p * n + bad.start_tile as usize] = 0x003F;
+    assert!(Game::from_view(&bad, &vc, &Extras::default(), &Fill::default(), CATALOG, &t).is_err());
+
+    // >255 city_parks -> Err instead of Counts::push panic
+    let mut bad = v.clone();
+    let parks_p = view::plane("city_parks").unwrap();
+    bad.tiles[parks_p * n + bad.start_tile as usize] = 300;
+    assert!(Game::from_view(&bad, &vc, &Extras::default(), &Fill::default(), CATALOG, &t).is_err());
+}

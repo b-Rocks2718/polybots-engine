@@ -352,7 +352,7 @@ impl Batch {
     }
 
     /// The SHA-256 of the batch's rule text, which every snapshot carries.
-    fn tables_digest(&self) -> &str {
+    pub fn tables_digest(&self) -> &str {
         let engine_fast::tables::Source::Own { sha256, .. } = self.tables.source();
         sha256
     }

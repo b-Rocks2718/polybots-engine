@@ -708,7 +708,7 @@ impl GpuBatch {
     /// The game in a slot, rebuilt from its block (for tests that compare states, and
     /// `export_state`). City names and viewer memory are those of the game's start.
     pub fn game(&mut self, slot: usize) -> Result<Option<Game>, String> {
-        self.usable()?;
+        self.sync()?;
         let s = self.slots.get_mut(slot).ok_or("slot out of range")?;
         let Some(origin) = s.config.as_ref() else {
             return Ok(None);
@@ -882,7 +882,16 @@ impl GpuBatch {
     /// the slot list crosses to the device.
     pub fn snapshot(&mut self, slots: &[usize]) -> Result<GpuSnapshot, String> {
         self.usable()?;
-        let bytes = self.device.slot_bytes() * slots.len().max(1) as u64;
+        let n = self.slots.len();
+        if slots.iter().any(|&k| k >= n) {
+            return Err("slot out of range".into());
+        }
+        let count = u64::try_from(slots.len().max(1)).map_err(|_| "snapshot size overflow")?;
+        let bytes = self
+            .device
+            .slot_bytes()
+            .checked_mul(count)
+            .ok_or("snapshot size overflow")?;
         let buffer = crate::device::Buffer::new(bytes)?;
         self.device.save_slots(slots, &buffer)?;
         Ok(GpuSnapshot {

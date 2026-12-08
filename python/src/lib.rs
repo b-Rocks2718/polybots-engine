@@ -1118,8 +1118,7 @@ impl Batch {
     /// a 2-seat game; when every other player is dead, the next of them), laid out as `views`;
     /// -1 in slots not playing. For a privileged critic only: it shows what the mover's view
     /// hides, and must never reach an actor's input. Every other output is the same with or
-    /// without it. Needs `outputs=("other_view",)`. Raises while any slot holds a loaded live
-    /// game, whose other seat is a real opponent.
+    /// without it. Needs `outputs=("other_view",)`.
     fn other_views<'py>(&mut self, py: Python<'py>) -> PyResult<Views<'py>> {
         self.asked("other_view")?;
         self.view_arrays(py, true)

@@ -206,11 +206,16 @@ fn plane<'a>(v: &'a View, name: &str) -> Result<&'a [i16], String> {
         .ok_or_else(|| "view planes".into())
 }
 
-fn bit_list<T: Copy + Default + From<u8>, const N: usize>(bits: i16) -> Inline<T, N> {
-    (0..15u8)
-        .filter(|k| bits >> k & 1 == 1)
-        .map(T::from)
-        .collect()
+fn bit_list<T: Copy + Default + From<u8>, const N: usize>(
+    bits: i16,
+) -> Result<Inline<T, N>, String> {
+    let mut out = Inline::new();
+    for k in 0..15u8 {
+        if bits >> k & 1 == 1 {
+            out.try_push(T::from(k))?;
+        }
+    }
+    Ok(out)
 }
 
 impl Game {
@@ -303,10 +308,50 @@ fn build(
         x: i as i32 % w,
         y: i as i32 / w,
     };
-    let at = |k: i16| if k < 0 { NULL } else { xy(k as usize) };
+    let at = |k: i16| {
+        if k < 0 || (k as usize) >= n {
+            NULL
+        } else {
+            xy(k as usize)
+        }
+    };
     let rows: &[[i32; 6]] = extras.moves.unwrap_or(&[]);
     // a row of `kind` whose field `field` (1 source, 2 target) is tile `i`
     let row = |kind: i32, field: usize, i: i32| rows.iter().any(|r| r[0] == kind && r[field] == i);
+    // row-absence inferences only hold during a normal turn (not a pending choice or final turn)
+    let normal_turn = extras.moves.is_some()
+        && !rows
+            .iter()
+            .any(|r| matches!(r[0], K_CITY_REWARD | K_PEACE_REPLY | K_END_MATCH));
+    let relation_of = |seat: i32| {
+        view.players
+            .iter()
+            .find(|p| i32::from(p.seat) == seat)
+            .map_or(0, |p| i32::from(p.relation))
+    };
+    if let Some(ft) = &fill.tiles {
+        if ft.len() != n {
+            return Err("the filled tiles do not match the board".into());
+        }
+    }
+    for (s, techs) in &fill.techs {
+        if !(1..=seats).contains(s) {
+            return Err("filled tech seat is out of range".into());
+        }
+        for &tk in techs {
+            if usize::try_from(tk)
+                .ok()
+                .and_then(|k| t.techs.get(k))
+                .is_none()
+            {
+                return Err("unknown tech in fill".into());
+            }
+        }
+    }
+    let decisions = fill.decisions.unwrap_or(0);
+    if decisions > u64::from(config.action_limit) {
+        return Err("filled decisions exceed action_limit".into());
+    }
 
     // ---- tiles ----
     let mut tiles: Vec<Tile> = (0..n)
@@ -331,8 +376,11 @@ fn build(
     };
     for (i, x) in tiles.iter_mut().enumerate() {
         if explored[i] == 1 {
-            x.explorers.push(viewer);
+            x.explorers.try_push(viewer)?;
             x.terrain = i32::from(terrain[i]);
+            if x.terrain == 8 {
+                return Err("mangrove terrain not implemented".into());
+            }
             x.climate = i32::from(climate[i]);
             x.resource = (resource[i] > 0).then_some(i32::from(resource[i]));
             x.owner = i32::from(owner[i]);
@@ -340,19 +388,19 @@ fn build(
             x.ruling_city = at(ruling[i]);
             x.has_road = road[i] == 1;
             x.has_route = route[i] == 1;
-            x.effects = bit_list(effects[i]);
+            x.effects = bit_list(effects[i])?;
             if improvement[i] > 0 {
                 let kind = i32::from(improvement[i]);
                 let mut m = city(kind, i32::from(level[i]), x.owner);
                 if kind == CITY {
                     for _ in 0..city_parks[i].max(0) {
-                        m.rewards.push(2);
+                        m.rewards.try_push(2)?;
                     }
                     for _ in 0..city_super[i].max(0) {
-                        m.rewards.push(6);
+                        m.rewards.try_push(6)?;
                     }
                     if city_wall[i] == 1 {
-                        m.rewards.push(1);
+                        m.rewards.try_push(1)?;
                     }
                     if x.owner == viewer {
                         m.population = i32::from(city_population[i]);
@@ -360,13 +408,20 @@ fn build(
                         m.connected_to_capital_of_player = i32::from(city_connected[i]);
                     }
                 } else if x.owner == viewer
-                    && extras.moves.is_some()
+                    && normal_turn
                     && !row(K_DECOMPOSE, 2, i as i32)
                     && decomposable(t, &view.tech)
+                    && !(kind <= 47 && (0x7fff_ffff_fff9_u64 >> (kind as u32 & 63)) & 1 == 0)
+                    && t.improvements.get(kind as usize).is_some_and(|d| {
+                        !(unit_kind[i] > 0 && d.improvement_abilities.has("bridge"))
+                    })
+                    && !(unit_kind[i] > 0
+                        && i32::from(unit_owner[i]) != viewer
+                        && relation_of(i32::from(unit_owner[i])) != crate::state::PEACE)
                 {
                     // the viewer could decompose it but the list does not offer it: it is
                     // decomposing already
-                    m.effects.push(DECOMPOSING);
+                    m.effects.try_push(DECOMPOSING)?;
                 }
                 x.improvement = Some(m);
             }
@@ -377,13 +432,37 @@ fn build(
                 improvement: if ruin_hint[i] == 1 { RUIN } else { 0 },
                 ..TileFill::default()
             });
+            if f.terrain == 8
+                || usize::try_from(f.terrain)
+                    .ok()
+                    .and_then(|k| t.terrain.get(k))
+                    .is_none()
+            {
+                return Err("unknown or unsupported terrain in fill".into());
+            }
+            if f.resource != 0
+                && usize::try_from(f.resource)
+                    .ok()
+                    .and_then(|k| t.resources.get(k))
+                    .is_none()
+            {
+                return Err("unknown resource in fill".into());
+            }
+            if f.improvement != 0
+                && usize::try_from(f.improvement)
+                    .ok()
+                    .and_then(|k| t.improvements.get(k))
+                    .is_none()
+            {
+                return Err("unknown improvement in fill".into());
+            }
             x.terrain = f.terrain;
             x.climate = f.climate;
             x.resource = (f.resource > 0).then_some(f.resource);
             x.owner = f.owner;
             x.capital_of = f.capital_of;
             x.has_road = f.road;
-            x.effects = bit_list(f.effects);
+            x.effects = bit_list(f.effects)?;
             if f.improvement > 0 {
                 x.improvement = Some(city(f.improvement, f.level, f.owner));
             }
@@ -391,13 +470,17 @@ fn build(
     }
     // a lighthouse's explorers, in the order they explored it
     for l in &view.lighthouses {
-        let x = &mut tiles[l.tile as usize];
+        let ti = usize::try_from(l.tile).map_err(|_| "lighthouse tile out of range")?;
+        if ti >= n {
+            return Err("lighthouse tile out of range".into());
+        }
+        let x = &mut tiles[ti];
         x.explorers.clear();
         for &e in l.explorers.iter().filter(|&&e| e > 0) {
-            x.explorers.push(i32::from(e));
+            x.explorers.try_push(i32::from(e))?;
         }
         if !x.explorers.contains(&viewer) {
-            x.explorers.push(viewer);
+            x.explorers.try_push(viewer)?;
         }
     }
 
@@ -435,7 +518,8 @@ fn build(
         birth_climate_skin: 0,
     };
     let full = |kind: i32, veteran: bool| -> Result<i32, String> {
-        let d = t.units.get(kind as usize).ok_or("unknown unit kind")?;
+        let k = usize::try_from(kind).map_err(|_| "unknown unit kind")?;
+        let d = t.units.get(k).ok_or("unknown unit kind")?;
         Ok(d.health + if veteran { 50 } else { 0 })
     };
     let mut on_tile: Vec<Option<usize>> = vec![None; n];
@@ -450,7 +534,7 @@ fn build(
         u.promotion_level = i32::from(veteran);
         u.xp = i32::from(unit_kills[i]);
         if who == viewer {
-            let fx: Inline<i64, 9> = bit_list(unit_effects[i]);
+            let fx: Inline<i64, 9> = bit_list(unit_effects[i])?;
             let carried = i32::from(unit_passenger[i]);
             let protect = carried > 0 && unit_has(t, kind, "protect");
             // the maximum the health is capped at: the passenger's unless the carrier protects
@@ -480,7 +564,7 @@ fn build(
             u.attacked = unit_attacked[i] == 1;
             u.home = at(unit_home[i]);
             u.created_turn = view.turn - 1;
-            if extras.moves.is_some()
+            if normal_turn
                 && !row(K_EXPLODE, 1, i as i32)
                 && unit_has(t, kind, "explode")
                 && !fx.contains(&0)
@@ -521,16 +605,16 @@ fn build(
         if f.tile >= n || on_tile[f.tile].is_some() {
             return Err("a filled unit on a tile that holds one".into());
         }
+        if !(1..=seats).contains(&f.owner) {
+            return Err("filled unit owner is not a seat".into());
+        }
+        let max_hp = full(f.kind, f.veteran)?;
         let mut u = unit(f.kind, f.owner, xy(f.tile));
         u.promotion_level = i32::from(f.veteran);
-        u.health = if f.health > 0 {
-            f.health
-        } else {
-            full(f.kind, f.veteran)?
-        };
+        u.health = if f.health > 0 { f.health } else { max_hp };
         u.moved = true;
         u.attacked = true;
-        u.effects = list_of(bit_list(f.effects));
+        u.effects = list_of(bit_list(f.effects)?);
         on_tile[f.tile] = Some(units.len());
         units.push(u);
     }
@@ -559,15 +643,14 @@ fn build(
         .map(|p| i32::from(p.seat))
         .filter(|&s| s != viewer)
         .collect();
-    let relation_of = |seat: i32| {
-        view.players
-            .iter()
-            .find(|p| i32::from(p.seat) == seat)
-            .map_or(0, |p| i32::from(p.relation))
-    };
     // offers of peace the viewer has made: from the fill, and from the legal rows where a met
     // living player gets no PeaceTreaty row although the viewer could offer one
-    let mut offered = fill.peace_offered.clone();
+    let mut offered: Vec<i32> = Vec::new();
+    for &other in &fill.peace_offered {
+        if !offered.contains(&other) {
+            offered.push(other);
+        }
+    }
     let cities_of = |who: i32| {
         (0..n)
             .any(|i| tiles[i].owner == who && tiles[i].improvement.is_some_and(|m| m.kind == CITY))
@@ -586,18 +669,28 @@ fn build(
         pl.start_tile = start.map_or(NULL, xy);
         if k == me {
             pl.action.currency = view.stars;
-            pl.available_tech = view.tech.iter().map(|&k| i32::from(k)).collect();
+            pl.available_tech = Inline::new();
+            for &tk in &view.tech {
+                pl.available_tech.try_push(i32::from(tk))?;
+            }
             pl.start_tile = at(view.start_tile);
             pl.casualties = view.units_lost;
-            pl.built_unique_improvements = view.monuments.iter().map(|&k| i32::from(k)).collect();
+            pl.built_unique_improvements = Inline::new();
+            for &mk in &view.monuments {
+                pl.built_unique_improvements.try_push(i32::from(mk))?;
+            }
             pl.action.tasks = Inline::new();
             for task in &view.tasks {
-                let kind = TaskKind(task.kind as u8);
+                let ti = usize::try_from(task.kind).map_err(|_| "unknown task kind")?;
+                if ti >= crate::step::TASKS.len() {
+                    return Err("unknown task kind".into());
+                }
+                let kind = TaskKind(ti as u8);
                 let counter =
                     |of: &str| (kind.name() == of).then_some(i64::from(task.counter.max(0)));
                 let explored_tiles = (kind.name() == "Explorer")
                     .then(|| explored.iter().filter(|&&e| e == 1).count() as i64);
-                pl.action.tasks.push(Task {
+                pl.action.tasks.try_push(Task {
                     kind,
                     flags: TaskFlags {
                         started: true,
@@ -607,22 +700,27 @@ fn build(
                     kills: counter("Killer"),
                     conversions: counter("Convert"),
                     explored_tiles,
-                });
+                })?;
             }
-            pl.known_players = met.iter().copied().collect();
-            pl.cities = (0..n)
-                .filter(|&i| {
-                    tiles[i].owner == id && tiles[i].improvement.is_some_and(|m| m.kind == CITY)
-                })
-                .count() as i32;
+            pl.known_players = Inline::new();
+            for &s in &met {
+                pl.known_players.try_push(s)?;
+            }
         } else {
             pl.action.currency = fill.stars.iter().find(|(s, _)| *s == id).map_or(0, |x| x.1);
             pl.available_tech = match fill.techs.iter().find(|(s, _)| *s == id) {
-                Some((_, techs)) => techs.iter().copied().collect(),
+                Some((_, techs)) => {
+                    let mut list = Inline::new();
+                    for &tk in techs {
+                        list.try_push(tk)?;
+                    }
+                    list
+                }
                 None => starting_tech(t, pl.tribe)?,
             };
             if met.contains(&id) {
-                pl.known_players = [viewer].into_iter().collect();
+                pl.known_players = Inline::new();
+                pl.known_players.try_push(viewer)?;
             }
             if !fill.dead.contains(&id) && (start.is_none() || !cities_of(id)) {
                 lost_capitals.push((id, k));
@@ -653,19 +751,34 @@ fn build(
             ..Relation::DEFAULT
         };
         if let Some(oi) = ids.iter().position(|&x| x == other) {
-            g.players[me].relations.push((other, mine));
-            g.players[oi].relations.push((viewer, its));
+            g.players[me].relations.try_push((other, mine))?;
+            g.players[oi].relations.try_push((viewer, its))?;
         }
     }
     // a met player whose capital or every city is out of sight still lives: it keeps a city
-    // on an unexplored tile (no tile is the target of a row that reads it)
+    // on an unexplored tile (prefer one not adjacent to any explored tile, so it never alters
+    // fog-edge movement or bridge rules)
+    let adj_explored = |i: usize| {
+        let c = xy(i);
+        (-1..=1).any(|dy| {
+            (-1..=1).any(|dx| {
+                let (nx, ny) = (c.x + dx, c.y + dy);
+                (0..w).contains(&nx)
+                    && (0..h).contains(&ny)
+                    && explored[(ny * w + nx) as usize] == 1
+            })
+        })
+    };
+    let hidden_ok = |i: usize, tiles: &[Tile]| {
+        explored[i] != 1
+            && tiles[i].unit.is_none()
+            && tiles[i].improvement.is_none()
+            && !view.lighthouses.iter().any(|l| l.tile as usize == i)
+    };
     for (id, k) in lost_capitals {
-        let hidden = (0..n).find(|&i| {
-            explored[i] != 1
-                && tiles[i].unit.is_none()
-                && tiles[i].improvement.is_none()
-                && !view.lighthouses.iter().any(|l| l.tile as usize == i)
-        });
+        let hidden = (0..n)
+            .find(|&i| hidden_ok(i, &tiles) && !adj_explored(i))
+            .or_else(|| (0..n).find(|&i| hidden_ok(i, &tiles)));
         let Some(i) = hidden else { continue };
         let x = &mut tiles[i];
         x.owner = id;
@@ -677,11 +790,23 @@ fn build(
             g.players[k].start_tile = x.coordinates;
         }
     }
+    // every seat's city count, after placing any hidden cities for out-of-sight living seats
+    for pl in &mut g.players {
+        let id = pl.action.id;
+        if id == NATURE {
+            continue;
+        }
+        pl.cities = tiles
+            .iter()
+            .filter(|x| x.owner == id && x.improvement.is_some_and(|m| m.kind == CITY))
+            .count() as i32;
+    }
     // peace offers seen in the rows: a met, living opponent with no PeaceTreaty row although the
     // viewer has the tech and is not at peace with it
-    if extras.moves.is_some() && player_has(t, &view.tech, "peacetreaty") {
+    if normal_turn && player_has(t, &view.tech, "peacetreaty") {
         for &other in &met {
             if relation_of(other) != crate::state::PEACE
+                && !fill.dead.contains(&other)
                 && !rows.iter().any(|r| r[0] == K_PEACE_TREATY && r[4] == other)
                 && !offered.contains(&other)
             {
@@ -691,10 +816,16 @@ fn build(
     }
     for other in offered {
         if let Some(o) = g.players.iter_mut().find(|p| p.action.id == other) {
-            o.messages.push(crate::state::Message {
-                kind: PEACE_REQUEST_MESSAGE,
-                sender: viewer,
-            });
+            if !o
+                .messages
+                .iter()
+                .any(|m| m.kind == PEACE_REQUEST_MESSAGE && m.sender == viewer)
+            {
+                o.messages.try_push(crate::state::Message {
+                    kind: PEACE_REQUEST_MESSAGE,
+                    sender: viewer,
+                })?;
+            }
         }
     }
 
@@ -708,14 +839,14 @@ fn build(
     g.current_state = crate::menu::STARTED;
     g.commands = 1;
     g.current_command = 1;
-    g.decisions = fill.decisions.unwrap_or(0);
+    g.decisions = decisions;
     g.actions.clear();
     g.triggers.clear();
     g.needs_routes = false;
     // what the screen shows besides the board: a choice to make, or the final turn
     for r in rows {
         match r[0] {
-            K_CITY_REWARD if r[2] >= 0 => {
+            K_CITY_REWARD if r[2] >= 0 && (r[2] as usize) < n => {
                 let c = xy(r[2] as usize);
                 if !g.triggers.iter().any(|x| x.coordinates == c) {
                     g.triggers.push(Trigger {
@@ -831,8 +962,9 @@ fn starting_tech(t: &Tables, tribe: i32) -> Result<Inline<i32, 56>, String> {
     let Some(d) = t.tribes.get(tribe as usize) else {
         return Ok(Inline::new());
     };
-    d.starting_tech
-        .iter()
-        .map(|name| t.techs.id(name).map(|k| k as i32))
-        .collect()
+    let mut out = Inline::new();
+    for name in &d.starting_tech {
+        out.try_push(t.techs.id(name)? as i32)?;
+    }
+    Ok(out)
 }

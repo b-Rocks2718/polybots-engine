@@ -780,6 +780,8 @@ EfDevice *ef_cuda_create(int32_t games, int32_t tile_cap, int32_t unit_cap, int3
     if (e == cudaSuccess) e = cudaMalloc(&d->d_counts, n * sizeof(int32_t));
     if (e == cudaSuccess) e = cudaMalloc(&d->d_offsets, n * sizeof(int64_t));
     if (e == cudaSuccess) e = cudaMemset(d->d_status, 0, n * sizeof(int32_t));
+    if (e == cudaSuccess) e = cudaMemset(d->d_winners, 0, n * sizeof(int32_t));
+    if (e == cudaSuccess) e = cudaMemset(d->d_results, 0, n * sizeof(EfResult));
     if (e == cudaSuccess) e = cudaMemset(d->d_counts, 0, n * sizeof(int32_t));
     if (e == cudaSuccess) e = cudaMemset(d->d_moves, 0, n * sizeof(EfMove));
     if (e == cudaSuccess) e = cudaMemset(d->d_games, 0, n * stride);
