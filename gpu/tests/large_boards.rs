@@ -99,15 +99,15 @@ fn arena_games_on_large_boards_play_as_on_the_cpu() {
         let mut outgrew: Vec<Option<usize>> = vec![None; n];
         let (mut max_rows, mut decisions) = (0, 0);
         for s in 0..=longest {
-            for k in 0..n {
+            for (k, first) in outgrew.iter_mut().enumerate() {
                 let at = format!("{size}x{size} game {k}, decision {s}");
                 let rows = cpu.moves(k).len();
                 max_rows = max_rows.max(rows);
                 same(&cpu, &mut raised, k, s % 25 == 0, &format!("{at} (raised)"));
-                if outgrew[k].is_none() && rows > DEFAULT_ROWS {
-                    outgrew[k] = Some(s);
+                if first.is_none() && rows > DEFAULT_ROWS {
+                    *first = Some(s);
                 }
-                if outgrew[k].is_some() {
+                if first.is_some() {
                     assert_eq!(default.status(k), Status::Failed, "{at} (default)");
                     assert!(default.reason(k).contains("legal list is full"), "{at}");
                 } else {

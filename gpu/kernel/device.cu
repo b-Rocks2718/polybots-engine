@@ -1198,8 +1198,7 @@ int ef_cuda_restore_slots(EfDevice *d, int32_t count, const int32_t *slots, cons
  * `nsources` distinct sources are packed once into the staging area, then unpacked into every
  * destination: two launches whatever the count, so one root fans out to every slot of a search
  * in one call, and a destination may also be a source. Only the slot lists cross from the host. */
-int ef_cuda_copy_slots(EfDevice *d, int32_t nsources, const int32_t *sources, int32_t count, const int32_t *dst,
-                       const int32_t *which) {
+int ef_cuda_copy_slots(EfDevice *d, int32_t nsources, const int32_t *sources, int32_t count, const int32_t *dst, const int32_t *which) {
     if (nsources < 0 || count < 0 || !ef_slots_ok(d, nsources, sources) || !ef_slots_ok(d, count, dst))
         return (int)cudaErrorInvalidValue;
     for (int32_t k = 0; k < count; k++)

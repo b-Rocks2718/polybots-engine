@@ -517,7 +517,7 @@ fn main() {
                 "step_decisions_per_second": decisions as f64 / step_s,
                 "step_seconds": step_s, "policy_seconds": policy_s, "reset_seconds": reset_s,
                 "bytes_to_device": traffic.0 - traffic_before.0, "bytes_to_host": traffic.1 - traffic_before.1,
-                "action_limit": if trained { serde_json::json!(caps) } else { serde_json::json!(limit) }, "batch_device_bytes": batch_bytes, "max_rows": max_rows,
+                "action_limit": if trained { serde_json::json!(caps) } else { serde_json::json!(limit) }, "batch_device_bytes": batch_bytes, "max_rows": max_rows, "snapshot_slot_bytes": b.slot_bytes(),
                 "device_total_bytes": engine_fast_gpu::device::memory().unwrap().1,
                 "includes": "on-device random policy, step, legal list and view per slot, status word; with_resets adds CPU restarts and uploads of finished slots"})
         );

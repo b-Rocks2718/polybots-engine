@@ -288,13 +288,13 @@ fn a_restored_snapshot_replays_bit_for_bit_on_the_device() {
         }
         for (s, m) in taken.iter().enumerate() {
             step(&mut cpu, &mut gpu, m, &format!("round {round}, replay {s}"));
-            for k in 0..n {
+            for (k, want) in seen[s].iter().enumerate() {
                 let got = (
                     gpu.status(k),
                     gpu.moves(k).to_vec(),
                     gpu.view(k).unwrap().cloned(),
                 );
-                assert!(got == seen[s][k], "round {round}, replay {s}, slot {k}");
+                assert!(got == *want, "round {round}, replay {s}, slot {k}");
             }
         }
     }
@@ -408,7 +408,7 @@ fn a_list_past_its_capacity_stops_its_game_alone() {
                     .collect();
                 if small.status(k) != Status::Playing || rows.is_empty() {
                     SKIP
-                } else if busy.is_empty() || rng.next() % 8 == 0 {
+                } else if busy.is_empty() || rng.next().is_multiple_of(8) {
                     rows.iter().position(|r| r[0] == 15).unwrap_or(0) as i32
                 } else {
                     busy[rng.next() % busy.len()] as i32

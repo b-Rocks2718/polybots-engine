@@ -921,4 +921,10 @@ impl GpuBatch {
     pub fn max_rows(&self) -> usize {
         self.device.max_rows()
     }
+
+    /// The device memory one saved slot takes in a `snapshot` (its game block, legal list,
+    /// view and outputs; not the scratch the next step rewrites).
+    pub fn slot_bytes(&self) -> u64 {
+        self.device.slot_bytes()
+    }
 }
