@@ -287,6 +287,27 @@ pub(crate) fn start_match(g: &mut Game, t: &Tables, out: &mut Vec<Action>) -> Re
 /// in the engine's own format, which the state names with their SHA-256 (`rules`), so states
 /// stay small and need no copy of the file in each.
 pub fn reset(config: &Config, rules: &str, t: &Tables) -> Result<Game, String> {
+    let (mut g, mut map_random) = skeleton(config, rules, t)?;
+    let settings = MapGeneratorSettings::from_preset(config.map);
+    // no west-placement request: the environment's settings never name a preferred player
+    select::select(&mut g, t, &settings, None, || map_random.next())?;
+    starting_roster(&mut g, t)?;
+    crate::step::submit(&mut g, t, 1, crate::action::Command::StartMatch)?;
+    if player_index(&g, NATURE)? == g.current_player_index as usize {
+        return Err("a game starting on Nature's turn not implemented".into());
+    }
+    crate::viewer::refresh(&mut g)?;
+    Ok(g)
+}
+
+/// The part of `reset` before the map: the checkpoint of `config` with a cleared board (water
+/// everywhere), the roster with its colours and names, and the map generator's random stream
+/// as `reset` goes on to read it. No map, no starting units, the match not started.
+pub(crate) fn skeleton(
+    config: &Config,
+    rules: &str,
+    t: &Tables,
+) -> Result<(Game, SystemRandom), String> {
     if !t.compiled_from(rules) {
         return Err("the tables were not compiled from the rule text given".into());
     }
@@ -382,14 +403,5 @@ pub fn reset(config: &Config, rules: &str, t: &Tables) -> Result<Game, String> {
     colors_and_names(&mut g, t, gameplay_seed)?;
     // the map generator's constructor makes a default Random it never reads
     default_random(&mut g)?;
-    let settings = MapGeneratorSettings::from_preset(config.map);
-    // no west-placement request: the environment's settings never name a preferred player
-    select::select(&mut g, t, &settings, None, || map_random.next())?;
-    starting_roster(&mut g, t)?;
-    crate::step::submit(&mut g, t, 1, crate::action::Command::StartMatch)?;
-    if player_index(&g, NATURE)? == g.current_player_index as usize {
-        return Err("a game starting on Nature's turn not implemented".into());
-    }
-    crate::viewer::refresh(&mut g)?;
-    Ok(g)
+    Ok((g, map_random))
 }

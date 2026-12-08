@@ -21,6 +21,7 @@ pub mod cymanti;
 pub mod economy;
 pub mod elyrion;
 pub mod explore;
+pub mod from_view;
 pub mod infiltrate;
 pub mod inline;
 pub mod linked;
