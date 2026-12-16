@@ -534,13 +534,7 @@ impl GpuBatch {
         let x = self.device.exports();
         // a slot's plane starts at its `cells` and has one entry per tile of its own board
         let tiles = self.slots[slot].tiles;
-        self.read_slot(
-            x.plane_outputs[p as usize],
-            x.cells as usize,
-            tiles,
-            slot,
-            p.name(),
-        )
+        self.read_slot(x.plane_outputs[p as usize], x.cells as usize, tiles, slot, p.name())
     }
 
     /// The income of `slot` (made with `Outputs::income`), as the CPU batch's `income`.

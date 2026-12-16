@@ -256,6 +256,7 @@ HOST_OUTPUTS = {
     "city_units": (np.int16, "cells"),
     "city_siege": (np.int16, "cells"),
     "border_edges": (np.int16, "cells"),
+    "hidden_enemy_nearby": (np.int16, "cells"),
     "city_score": (np.int32, "cells"),
     "income": (np.int32, None),
     "progression": (np.int32, engine_fast.PROGRESSION_LEN),
@@ -287,7 +288,7 @@ class OutputsTest(unittest.TestCase):
                 # slots not playing (the last one is never started) have none
                 self.assertTrue((out[name][status != 1] == -1).all(), name)
             self.assertTrue((out["income"][status == 1] >= 0).all())
-            tiles = batch.views()[0]
+            tiles, scalars, _, _ = batch.views()
             owner = tiles[:, engine_fast.TILE_PLANES.index("unit_owner")]
             panel = out["max_health"] >= 0
             # a unit's panel shows only where the view shows the unit (a carrier's maximum
@@ -295,6 +296,9 @@ class OutputsTest(unittest.TestCase):
             self.assertTrue((owner[panel] > 0).all())
             for name in ("defence", "movement", "attack_modifier"):
                 self.assertTrue(((out[name] >= 0) == panel).all(), name)
+            viewer = scalars[:, engine_fast.SCALAR_FIELDS.index("viewer")][:, None]
+            self.assertTrue(((out["hidden_enemy_nearby"] >= 0) == (panel & (owner == viewer))).all())
+            self.assertTrue(np.isin(out["hidden_enemy_nearby"], (-1, 0, 1)).all())
             explored = tiles[:, engine_fast.TILE_PLANES.index("explored")] == 1
             city = tiles[:, engine_fast.TILE_PLANES.index("improvement")] == 1
             self.assertTrue(((out["city_score"] >= 0) == (explored & city)).all())

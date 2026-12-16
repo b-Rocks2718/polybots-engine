@@ -47,7 +47,7 @@ pub fn legal_previews(g: &Game, t: &Tables) -> Result<(Vec<Move>, Vec<[i16; 4]>)
 }
 
 /// The optional outputs a batch can be made with, by name.
-pub const OUTPUTS: [&str; 13] = [
+pub const OUTPUTS: [&str; 14] = [
     "previews",
     "defence",
     "income",
@@ -61,6 +61,7 @@ pub const OUTPUTS: [&str; 13] = [
     "city_score",
     "border_edges",
     "progression",
+    "hidden_enemy_nearby",
 ];
 
 /// The optional outputs that are one int16 plane over the tiles for the player to move
@@ -83,10 +84,12 @@ pub enum Plane {
     CitySiege,
     /// `queries::border_edges`
     BorderEdges,
+    /// `queries::hidden_enemy_nearby`: 1 on own panel units adjacent to an invisible hostile unit
+    HiddenEnemyNearby,
 }
 
 impl Plane {
-    pub const ALL: [Plane; 8] = [
+    pub const ALL: [Plane; 9] = [
         Plane::Defence,
         Plane::MaxHealth,
         Plane::Movement,
@@ -95,6 +98,7 @@ impl Plane {
         Plane::CityUnits,
         Plane::CitySiege,
         Plane::BorderEdges,
+        Plane::HiddenEnemyNearby,
     ];
 
     /// Its name in `OUTPUTS`.
@@ -108,6 +112,7 @@ impl Plane {
             Plane::CityUnits => "city_units",
             Plane::CitySiege => "city_siege",
             Plane::BorderEdges => "border_edges",
+            Plane::HiddenEnemyNearby => "hidden_enemy_nearby",
         }
     }
 
@@ -134,6 +139,7 @@ impl Plane {
             Plane::CityUnits => queries::city_units(g, viewer, &mut out),
             Plane::CitySiege => queries::city_siege(g, viewer, &mut out),
             Plane::BorderEdges => queries::border_edges(g, viewer, &mut out),
+            Plane::HiddenEnemyNearby => queries::hidden_enemy_nearby(g, viewer, &mut out),
         }
         Ok(out)
     }

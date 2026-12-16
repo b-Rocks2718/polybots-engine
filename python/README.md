@@ -42,10 +42,9 @@ macOS, Intel:
 
     pip install https://github.com/polybots-dev/polybots-engine/releases/download/v0.2.0/engine_fast-0.2.0-cp311-abi3-macosx_11_0_x86_64.whl
 
-The repository's `wheels/` folder has two more; from the repository's top folder:
+The repository's `wheels/` folder has the 0.3.0 Linux CUDA wheel; from the repository's top folder:
 
-    pip install wheels/macos/engine_fast-0.2.0-cp311-abi3-macosx_11_0_arm64.whl   # macOS, Apple silicon
-    pip install wheels/cuda/engine_fast-0.2.0-cp311-abi3-linux_x86_64.whl         # Linux x86_64, CPU and GPU
+    pip install wheels/cuda/engine_fast-0.3.0-cp311-abi3-linux_x86_64.whl         # Linux x86_64, CPU and GPU (0.3.0)
 
 The release's Linux wheels need glibc 2.28 or later (Ubuntu 22.04: use its `python3.11`
 package, since its own Python is 3.10). The CUDA wheel is not a manylinux wheel (built with
@@ -214,6 +213,7 @@ boosts or a foreign city's population progress, so none is computed unless asked
 | `city_siege` | `city_siege()` | int16 `[games, size * size]` | 1 on an explored city another player's seen unit stands in, 0 on other explored tiles |
 | `city_score` | `city_score()` | int32 `[games, size * size]` | per explored city, its score: base, (level + 1) x 50, progress x 5, and its monuments' growth |
 | `border_edges` | `border_edges()` | int16 `[games, size * size]` | per explored tile, the sides where its owner's territory ends, as bits: 1 north (y + 1), 2 south, 4 east, 8 west; 0 on an unowned tile |
+| `hidden_enemy_nearby` | `hidden_enemy_nearby()` | int16 `[games, size * size]` | 1 on each of the player to move's own panel units adjacent to an invisible foreign unit not at peace (the game's eye/detect indicator for Cloaks and Dinghies), 0 on its other own panel units, -1 elsewhere |
 | `progression` | `progression()` | int32 `[games, PROGRESSION_LEN]` (73) | the player's lists in fixed rows: units lost, start tile, revealed resources, monuments, tasks, lighthouses and embassies (below) |
 | `other_view` | `other_views()` | as `views()` | the view of the next seat in turn order after the player to move, dead players skipped (when every other player is dead, the next of them); -1 in slots not playing. For a critic that may see more than the player, never as a policy's input. Raises while a slot holds a loaded live game |
 

@@ -14,11 +14,11 @@ use engine_fast::reset::{self, Config};
 use engine_fast::state::Game;
 use engine_fast::tables::Tables;
 use engine_fast::{menu, step};
-use engine_fast_frame::Action;
 use engine_fast_gpu::device::DeviceBatch;
 use engine_fast_gpu::state::{self as blocks, Block};
 use engine_fast_gpu::step::{twin_advance, EfMove};
 use engine_fast_gpu::tables::DeviceTables;
+use engine_fast_frame::Action;
 use std::time::Instant;
 
 const CATALOG: &str = include_str!("../../../rules/rules-124.json");

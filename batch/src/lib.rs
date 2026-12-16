@@ -9,6 +9,7 @@
 //! on which other games share the batch, and a game that the engine cannot continue stops
 //! alone, with its reason, while the rest play on.
 
+pub mod determinize;
 pub mod outputs;
 pub mod table;
 
@@ -318,6 +319,65 @@ impl Batch {
         if let Some(slot) = self.slots.get_mut(slot) {
             slot.stop(Status::Empty, String::new());
         }
+    }
+
+    /// Copy slot `src` into each slot in `dsts` in RAM (no history replay).
+    pub fn clone_slots(&mut self, src: usize, dsts: &[usize]) -> Result<(), String> {
+        let s = self.slots.get(src).ok_or("src slot out of range")?;
+        let game = s.game.clone();
+        let seat = s.seat;
+        let status = s.status;
+        let reason = s.reason.clone();
+        let winner = s.winner;
+        let offered = s.offered.clone();
+        let moves = s.moves.clone();
+        let view = s.view.clone();
+        for &dst in dsts {
+            if dst == src {
+                continue;
+            }
+            let d = self.slots.get_mut(dst).ok_or("dst slot out of range")?;
+            d.game = game.clone();
+            d.seat = seat;
+            d.status = status;
+            d.reason = reason.clone();
+            d.winner = winner;
+            d.offered = offered.clone();
+            d.moves = moves.clone();
+            d.view = view.clone();
+            d.view_kept = Default::default();
+        }
+        Ok(())
+    }
+
+    /// Build a sanitized belief-determinized copy of `src` into `dst` for viewer `seat`.
+    /// Overwrites every hidden tile, hidden unit, hidden resource, opponent tech/stars/score,
+    /// and RNG seed strictly from `spec`, leaving `src` untouched.
+    pub fn determinize_slot(
+        &mut self,
+        src: usize,
+        dst: usize,
+        seat: i32,
+        spec: &determinize::DeterminizeSpec<'_>,
+    ) -> Result<(), String> {
+        let src_game = self
+            .slots
+            .get(src)
+            .ok_or("src slot out of range")?
+            .game
+            .as_ref()
+            .ok_or("src slot has no game")?;
+        let det = determinize::determinize_game(src_game, &self.tables, seat, spec)?;
+        let t = &self.tables;
+        let d = self.slots.get_mut(dst).ok_or("dst slot out of range")?;
+        d.guarded(|slot| {
+            slot.reason.clear();
+            slot.seat = None;
+            slot.view_kept = Default::default();
+            slot.game = Some(det);
+            slot.refresh(t)
+        });
+        Ok(())
     }
 
     /// The slot's legal move `index` as the serialized command the backend takes.

@@ -251,9 +251,7 @@ impl Batch {
         for (slot, row) in rows.into_iter().enumerate() {
             let Some(r) = row else { continue };
             if r.len() != width {
-                return Err(refuse(format!(
-                    "slot {slot}: a row larger than the batch's"
-                )));
+                return Err(refuse(format!("slot {slot}: a row larger than the batch's")));
             }
             out.row_mut(slot).assign(&Array1::from_vec(r));
         }
@@ -261,11 +259,7 @@ impl Batch {
     }
 
     /// Plane `p` of every slot as int16 `[games, size * size]`, -1 in slots not playing.
-    fn plane_rows<'py>(
-        &mut self,
-        py: Python<'py>,
-        p: Plane,
-    ) -> PyResult<Bound<'py, PyArray2<i16>>> {
+    fn plane_rows<'py>(&mut self, py: Python<'py>, p: Plane) -> PyResult<Bound<'py, PyArray2<i16>>> {
         self.asked(p.name())?;
         self.inner.sync().map_err(refuse)?;
         let planes = (0..self.inner.len())
@@ -452,6 +446,14 @@ impl Batch {
     /// border does. Needs `outputs=("border_edges",)`.
     fn border_edges<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i16>>> {
         self.plane_rows(py, Plane::BorderEdges)
+    }
+
+    /// 1 on each of the player to move's own units with an info panel that stands adjacent to an
+    /// invisible foreign unit not at peace (the game's eye/detect indicator for Cloaks and
+    /// Dinghies), 0 on its other own panel units, -1 elsewhere and in slots not playing. Int16
+    /// `[games, size * size]`. Needs `outputs=("hidden_enemy_nearby",)`.
+    fn hidden_enemy_nearby<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i16>>> {
+        self.plane_rows(py, Plane::HiddenEnemyNearby)
     }
 
     /// The income the player to move is shown (units hidden from it count as absent), int32
@@ -723,6 +725,68 @@ impl Batch {
             py,
             &[&RULES_VERSION.to_le_bytes()[..], &command].concat(),
         ))
+    }
+
+    /// Empty a slot (cpu backend only).
+    fn clear(&mut self, slot: usize) -> PyResult<()> {
+        let b = self.cpu_mut("clear")?;
+        b.clear(slot);
+        Ok(())
+    }
+
+    /// Copy slot `src` into every slot index in `dsts` in RAM (cpu backend only).
+    fn clone_slots(&mut self, src: usize, dsts: Vec<usize>) -> PyResult<()> {
+        let b = self.cpu_mut("clone_slots")?;
+        b.clone_slots(src, &dsts).map_err(refuse)
+    }
+
+    /// Build a sanitized belief-determinized copy of `src` in `dst` for viewer `seat` (cpu backend
+    /// only). Overwrites all hidden tiles, unrevealed resources, invisible units, opponent stars/
+    /// techs/score, unit IDs, memory, and RNG seeds strictly from the provided belief arrays.
+    #[allow(clippy::too_many_arguments)]
+    fn determinize_slot(
+        &mut self,
+        src: usize,
+        dst: usize,
+        seat: i32,
+        terrain: PyArrayLike1<'_, i16, AllowTypeChange>,
+        resource: PyArrayLike1<'_, i16, AllowTypeChange>,
+        improvement: PyArrayLike1<'_, i16, AllowTypeChange>,
+        owner: PyArrayLike1<'_, i16, AllowTypeChange>,
+        unit_kind: PyArrayLike1<'_, i16, AllowTypeChange>,
+        unit_owner: PyArrayLike1<'_, i16, AllowTypeChange>,
+        unit_health: PyArrayLike1<'_, i16, AllowTypeChange>,
+        city_level: PyArrayLike1<'_, i16, AllowTypeChange>,
+        opp_tech: PyArrayLike1<'_, u8, AllowTypeChange>,
+        opp_stars: i32,
+        opp_score: i64,
+        rng_seed: i64,
+    ) -> PyResult<()> {
+        let b = self.cpu_mut("determinize_slot")?;
+        let terrain_v: Vec<i16> = terrain.as_array().iter().copied().collect();
+        let resource_v: Vec<i16> = resource.as_array().iter().copied().collect();
+        let improvement_v: Vec<i16> = improvement.as_array().iter().copied().collect();
+        let owner_v: Vec<i16> = owner.as_array().iter().copied().collect();
+        let unit_kind_v: Vec<i16> = unit_kind.as_array().iter().copied().collect();
+        let unit_owner_v: Vec<i16> = unit_owner.as_array().iter().copied().collect();
+        let unit_health_v: Vec<i16> = unit_health.as_array().iter().copied().collect();
+        let city_level_v: Vec<i16> = city_level.as_array().iter().copied().collect();
+        let opp_tech_v: Vec<u8> = opp_tech.as_array().iter().copied().collect();
+        let spec = batch::determinize::DeterminizeSpec {
+            terrain: &terrain_v,
+            resource: &resource_v,
+            improvement: &improvement_v,
+            owner: &owner_v,
+            unit_kind: &unit_kind_v,
+            unit_owner: &unit_owner_v,
+            unit_health: &unit_health_v,
+            city_level: &city_level_v,
+            opp_tech: &opp_tech_v,
+            opp_stars,
+            opp_score,
+            rng_seed,
+        };
+        b.determinize_slot(src, dst, seat, &spec).map_err(refuse)
     }
 
     /// Per slot: 0 empty, 1 playing, 2 ended, 3 truncated, 4 refused, 5 failed (`STATUS`).
