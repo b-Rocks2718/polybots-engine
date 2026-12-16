@@ -419,3 +419,78 @@ fn the_hidden_enemy_warning_survives_copies_and_reaches_a_shadow_only_by_its_fil
     assert!(warned > 0, "no warning seen");
     eprintln!("{warned} warnings");
 }
+
+/// The move that makes the most of a short line: a Research where one is offered, else a Move,
+/// with an EndTurn every fourth step.
+fn line_move(rows: &[engine_fast_batch::Move], step: usize) -> i32 {
+    let of = |kind: i32| rows.iter().position(|r| r[0] == kind);
+    of(15)
+        .filter(|_| step % 4 == 3)
+        .or_else(|| of(8))
+        .or_else(|| of(6))
+        .or_else(|| of(15))
+        .or_else(|| rows.iter().position(|r| r[0] != 35))
+        .map_or(SKIP, |i| i as i32)
+}
+
+/// A shadow straight from `load_view_of`, with nothing patched, is stepped as any game: its
+/// Moves, Researches and EndTurns are applied and no rule refuses it.
+#[test]
+fn a_raw_shadow_is_stepped_without_a_refusal() {
+    let n = 12;
+    let mut b = played(n, 0, 83);
+    let mut c = Batch::new(CATALOG, n, 4).unwrap();
+    let mut rng = Rng(89);
+    let mut applied = vec![Applied::Skipped; n];
+    let mut taken = std::collections::BTreeMap::new();
+    for round in 0..10 {
+        let playing: Vec<usize> = (0..n).filter(|&k| b.status(k) == Status::Playing).collect();
+        for &k in &playing {
+            let state = b.export_state(k).unwrap();
+            c.load_state(k, &state).unwrap();
+            // half with the default belief, half with the other seats' stars and techs
+            let fill = if (round + k) % 2 == 0 {
+                Fill::default()
+            } else {
+                known_fill(b.game(k).unwrap())
+            };
+            c.load_view_of(k, k, &fill).unwrap();
+        }
+        let turns: Vec<i32> = (0..n).map(|k| c.view(k).map_or(0, |v| v.turn)).collect();
+        for step in 0..20 {
+            let m: Vec<i32> = (0..n)
+                .map(|k| match playing.contains(&k) {
+                    true => line_move(c.moves(k), step),
+                    false => SKIP,
+                })
+                .collect();
+            for (k, &i) in m.iter().enumerate().filter(|(_, &i)| i != SKIP) {
+                *taken.entry(c.moves(k)[i as usize][0]).or_insert(0) += 1;
+            }
+            c.step(&m, &mut applied).unwrap();
+            for &k in &playing {
+                assert!(
+                    matches!(c.status(k), Status::Playing | Status::Ended),
+                    "round {round}, step {step}, slot {k}: {:?}: {}",
+                    c.status(k),
+                    c.reason(k)
+                );
+                assert!(m[k] == SKIP || applied[k] == Applied::Stepped);
+            }
+        }
+        for &k in playing.iter().filter(|&&k| c.status(k) == Status::Playing) {
+            assert!(
+                c.view(k).unwrap().turn > turns[k],
+                "round {round}, slot {k}: no turn passed"
+            );
+        }
+        for _ in 0..15 {
+            let m = moves(&b, &mut rng);
+            b.step(&m, &mut applied).unwrap();
+        }
+    }
+    eprintln!("moves by kind {taken:?}");
+    for kind in [6, 8, 15] {
+        assert!(taken.get(&kind).is_some_and(|&n| n > 50), "{taken:?}");
+    }
+}

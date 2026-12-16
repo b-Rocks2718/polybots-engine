@@ -451,7 +451,9 @@ fn a_list_past_its_capacity_stops_its_game_alone() {
 #[test]
 fn the_hidden_enemy_warning_follows_loads_copies_and_restores_on_the_device() {
     let n = 12;
-    let (mut src, _) = played(n, 11, n, 0, Outputs::default());
+    let mut src = Batch::new(CATALOG, n, 4).unwrap();
+    let configs: Vec<(usize, Config)> = (0..n).map(|k| (k, config(k, 11))).collect();
+    src.reset(&configs).unwrap();
     let mut cpu = Batch::new(CATALOG, 4, 1).unwrap();
     let outputs = Outputs::named(&["hidden_enemy_nearby"]).unwrap();
     let mut gpu = GpuBatch::with_outputs(CATALOG, 4, 1, 11, outputs).unwrap();
@@ -503,4 +505,79 @@ fn the_hidden_enemy_warning_follows_loads_copies_and_restores_on_the_device() {
         }
     }
     assert!(warned > 0, "no warning seen");
+}
+
+/// A shadow straight from `load_view_of`, with nothing patched, is stepped on the device as any
+/// game: fifteen moves with a Research where one is offered, Moves, and an EndTurn every fourth
+/// step. No rule refuses it, and the CPU batch's shadow stays equal all along.
+#[test]
+fn a_raw_shadow_is_stepped_on_the_device_without_a_refusal() {
+    let n = 12;
+    let mut src = Batch::new(CATALOG, n, 4).unwrap();
+    let configs: Vec<(usize, Config)> = (0..n).map(|k| (k, config(k, 11))).collect();
+    src.reset(&configs).unwrap();
+    let mut cpu = Batch::new(CATALOG, n, 4).unwrap();
+    let mut gpu = GpuBatch::with_outputs(CATALOG, n, 4, 11, Outputs::default()).unwrap();
+    let mut rng = Rng(89);
+    let mut taken = std::collections::BTreeMap::new();
+    for round in 0..8 {
+        let playing: Vec<usize> = (0..n)
+            .filter(|&k| src.status(k) == Status::Playing)
+            .collect();
+        for &k in &playing {
+            let g = src.game(k).unwrap().clone();
+            cpu.load_game(k, g.clone()).unwrap();
+            gpu.load_game(k, g).unwrap();
+            cpu.load_view_of(k, k, &Fill::default()).unwrap();
+            gpu.load_view_of(k, k, &Fill::default()).unwrap();
+        }
+        compare(&cpu, &mut gpu, &format!("round {round}: shadows"), true);
+        let turns: Vec<i32> = (0..n).map(|k| cpu.view(k).map_or(0, |v| v.turn)).collect();
+        for s in 0..15 {
+            let at = format!("round {round}, step {s}");
+            let m: Vec<i32> = (0..n)
+                .map(|k| {
+                    let rows = cpu.moves(k);
+                    let of = |kind: i32| rows.iter().position(|r| r[0] == kind);
+                    if !playing.contains(&k) {
+                        return SKIP;
+                    }
+                    of(15)
+                        .filter(|_| s % 4 == 3)
+                        .or_else(|| of(8))
+                        .or_else(|| of(6))
+                        .or_else(|| of(15))
+                        .or_else(|| rows.iter().position(|r| r[0] != 35))
+                        .map_or(SKIP, |i| i as i32)
+                })
+                .collect();
+            for (k, &i) in m.iter().enumerate().filter(|(_, &i)| i != SKIP) {
+                *taken.entry(cpu.moves(k)[i as usize][0]).or_insert(0) += 1;
+            }
+            step(&mut cpu, &mut gpu, &m, &at);
+            compare(&cpu, &mut gpu, &at, s == 14);
+            for &k in &playing {
+                assert!(
+                    matches!(gpu.status(k), Status::Playing | Status::Ended),
+                    "{at}, slot {k}: {:?}: {}",
+                    gpu.status(k),
+                    gpu.reason(k)
+                );
+            }
+        }
+        for &k in &playing {
+            if gpu.status(k) == Status::Playing {
+                let turn = gpu.view(k).unwrap().unwrap().turn;
+                assert!(turn > turns[k], "round {round}, slot {k}: no turn passed");
+            }
+        }
+        let mut applied = vec![Applied::Skipped; n];
+        for _ in 0..15 {
+            let m = moves(&src, &mut rng, &[]);
+            src.step(&m, &mut applied).unwrap();
+        }
+    }
+    for kind in [6, 8, 15] {
+        assert!(taken.get(&kind).is_some_and(|&n| n > 20), "{taken:?}");
+    }
 }

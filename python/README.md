@@ -42,20 +42,14 @@ macOS, Intel:
 
     pip install https://github.com/polybots-dev/polybots-engine/releases/download/v0.2.0/engine_fast-0.2.0-cp311-abi3-macosx_11_0_x86_64.whl
 
-The repository's `wheels/` folder has the 0.3.0 Linux CUDA wheel; from the repository's top folder:
-
-    pip install wheels/cuda/engine_fast-0.3.0-cp311-abi3-linux_x86_64.whl         # Linux x86_64, CPU and GPU (0.3.0)
-
-That wheel is upstream's build: it has none of this fork's search calls (`copy_slots`,
-`snapshot`, `load_view`, `max_moves`, ...). Build from source for those.
+Those packages are upstream's builds: they have none of this fork's search calls (`copy_slots`,
+`snapshot`, `load_view`, `max_moves`, ...). This fork is version `0.3.0+m3` and keeps no built
+wheel in the repository: build it from source, as below.
 
 The release's Linux wheels need glibc 2.28 or later (Ubuntu 22.04: use its `python3.11`
-package, since its own Python is 3.10). The CUDA wheel is not a manylinux wheel (built with
-glibc 2.39) and runs on GPUs of compute capability 8.6 to 8.9 only, with a driver for CUDA 12.
-The main README has the details.
+package, since its own Python is 3.10). The main README has the details.
 
-Anywhere else, build from source with a Rust toolchain on the path, from the
-repository's top folder:
+To build from source, with a Rust toolchain on the path, from the repository's top folder:
 
     pip install ./python
 
@@ -67,7 +61,8 @@ only on a phone or tablet.
 
 To build the GPU backend from source, run `maturin build --release --features cuda` in
 `python/` on a machine with CUDA 12 and its `nvcc`. `EF_CUDA_ARCH` picks the GPU architecture
-(default `sm_86`). The device code takes several minutes to compile.
+(default `sm_86`, which runs on compute capability 8.6 to 8.9 only). The wheel it writes is
+named `engine_fast-0.3.0+m3-cp311-abi3-*.whl`. The device code takes several minutes to compile.
 
 ## Quick start
 
@@ -155,9 +150,9 @@ snapshots stay in device memory.
   with the default fill (a bridge's far bank and hidden units next to explored tiles are the
   misses). `hidden_enemy_nearby` is 0 on the player's units in a shadow, whatever `src` shows,
   unless `units` names the hidden unit (effects bit 3, so 8): read the warning from `src`.
-- `clear(slot)` empties a slot, `clone_slots(src, dsts)` is upstream's `clone_slot` (a repeated
+- `clear(slot)` empties a slot (a slot out of range is a `ValueError`), `clone_slots(src, dsts)` is upstream's `clone_slot` (a repeated
   destination or the source itself is accepted), and `determinize_slot(src, dst, seat, ...)`
-  is upstream's belief determinizer, for games of two seats (`ARCHITECTURE.md` compares it with
+  is upstream's belief determinizer, for games of two seats only (`ARCHITECTURE.md` compares it with
   `load_view`). These three are on the cpu backend only.
 
 ```python

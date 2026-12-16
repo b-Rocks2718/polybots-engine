@@ -2,9 +2,11 @@
 //! `load_view_of`: two ways to a search root that do not disturb each other.
 
 use engine_fast::contract;
-use engine_fast::reset::Config;
-use engine_fast::view::TILE_PLANES;
-use engine_fast_batch::determinize::DeterminizeSpec;
+use engine_fast::reset::{reset, Config};
+use engine_fast::state::{Game, Relation, Xy, PEACE};
+use engine_fast::tables::Tables;
+use engine_fast::view::{self, View, TILE_PLANES};
+use engine_fast_batch::determinize::{determinize_game, DeterminizeSpec};
 use engine_fast_batch::outputs::Plane;
 use engine_fast_batch::{Applied, Batch, Status, SKIP};
 
@@ -148,4 +150,317 @@ fn a_determinized_slot_shows_the_seats_view_and_feeds_the_shadow_loader() {
         }
     }
     assert!(checked > 30, "{checked} decisions checked");
+}
+
+/// A belief of one board: everything empty but what a test sets.
+#[derive(Clone)]
+struct Belief {
+    terrain: Vec<i16>,
+    resource: Vec<i16>,
+    zero: Vec<i16>,
+    techs: Vec<u8>,
+}
+
+impl Belief {
+    fn new(n: usize, terrain: i16) -> Belief {
+        Belief {
+            terrain: vec![terrain; n],
+            resource: vec![0; n],
+            zero: vec![0; n],
+            techs: vec![0; 64],
+        }
+    }
+
+    fn spec(&self) -> DeterminizeSpec<'_> {
+        DeterminizeSpec {
+            terrain: &self.terrain,
+            resource: &self.resource,
+            improvement: &self.zero,
+            owner: &self.zero,
+            unit_kind: &self.zero,
+            unit_owner: &self.zero,
+            unit_health: &self.zero,
+            city_level: &self.zero,
+            opp_tech: &self.techs,
+            opp_stars: 3,
+            opp_score: 100,
+            rng_seed: 42,
+        }
+    }
+}
+
+fn started(tribes: Vec<i32>) -> (Tables, Game) {
+    let t = Tables::compile(CATALOG).unwrap();
+    let c = Config {
+        tribes,
+        ..config(0)
+    };
+    let g = reset(&c, CATALOG, &t).unwrap();
+    (t, g)
+}
+
+fn view_of(g: &Game, t: &Tables, seat: i32) -> View {
+    let mut v = View::default();
+    view::write(g, t, seat, &mut v).unwrap();
+    v
+}
+
+fn at(v: &View, plane: &str, i: usize) -> i16 {
+    v.tile_plane(view::plane(plane).unwrap())[i]
+}
+
+#[test]
+fn a_game_of_more_than_two_seats_is_refused() {
+    for tribes in [vec![2, 7, 9], vec![2, 7, 9, 5]] {
+        let seats = tribes.len();
+        let mut b = Batch::new(CATALOG, 2, 1).unwrap();
+        let c = Config {
+            tribes,
+            ..config(0)
+        };
+        b.reset(&[(0, c), (1, config(1))]).unwrap();
+        let kept = digest(&b, 1);
+        let belief = Belief::new(121, 3);
+        for seat in 1..=seats as i32 {
+            let e = b.determinize_slot(0, 1, seat, &belief.spec()).unwrap_err();
+            assert!(e.contains(&format!("{seats} seats")), "{e}");
+        }
+        assert_eq!(digest(&b, 1), kept, "the destination changed");
+    }
+}
+
+/// Two real games that differ only in resources the seat cannot see give the same world,
+/// whatever the belief: neither their presence nor their absence shows. The seat's view is kept
+/// too, under a belief that states kinds it would see.
+#[test]
+fn an_unrevealed_resource_does_not_leak_from_the_source() {
+    let (t, g) = started(vec![9, 2]);
+    let seat = 1;
+    let v = view_of(&g, &t, seat);
+    let n = g.tiles.len();
+    let shown = |r: i32| v.revealed_resources >> r & 1 == 1;
+    let allowed = |r: usize, terrain: i32| {
+        let needs = &t.resources.get(r).unwrap().resource_terrain_requirements;
+        needs
+            .iter()
+            .any(|name| t.terrain.id(name).unwrap() as i32 == terrain)
+    };
+    let kinds = 1..t.resources.len();
+    // explored, no improvement, and nothing shown: what is there is the seat's question
+    let open: Vec<usize> = (0..n)
+        .filter(|&i| {
+            at(&v, "explored", i) == 1
+                && g.tiles[i].improvement.is_none()
+                && at(&v, "resource", i) == 0
+        })
+        .collect();
+    let (mut bare, mut rich) = (g.clone(), g.clone());
+    let mut hidden = 0;
+    for &i in &open {
+        let kind = kinds
+            .clone()
+            .find(|&r| !shown(r as i32) && allowed(r, g.tiles[i].terrain));
+        bare.tile_mut(i).resource = None;
+        rich.tile_mut(i).resource = kind.map(|r| r as i32);
+        hidden += usize::from(kind.is_some());
+    }
+    assert!(hidden > 0, "no tile can hold a hidden resource");
+    assert_eq!(view_of(&bare, &t, seat), v);
+    assert_eq!(view_of(&rich, &t, seat), v);
+
+    let (mut placed, mut refused) = (0, 0);
+    for stated in 0..kinds.end as i16 {
+        let mut belief = Belief::new(n, 3);
+        belief.resource = vec![stated; n];
+        let a = determinize_game(&bare, &t, seat, &belief.spec()).unwrap();
+        let b = determinize_game(&rich, &t, seat, &belief.spec()).unwrap();
+        assert_eq!(
+            contract::digest(&a.export()),
+            contract::digest(&b.export()),
+            "belief {stated}: the worlds differ"
+        );
+        assert_eq!(view_of(&a, &t, seat), v, "belief {stated}: view");
+        for i in (0..n).filter(|&i| at(&v, "explored", i) == 1) {
+            let got = a.tiles[i].resource;
+            if a.tiles[i].improvement.is_some() {
+                assert_eq!(got, None);
+            } else if !open.contains(&i) {
+                // a resource the seat sees stays, whatever the belief states
+                assert_eq!(got, Some(i32::from(at(&v, "resource", i))), "tile {i}");
+            } else {
+                // else the belief's, if it is a hidden kind the terrain takes
+                let r = i32::from(stated);
+                let fits = r > 0 && allowed(r as usize, g.tiles[i].terrain);
+                let want = (fits && !shown(r)).then_some(r);
+                assert_eq!(got, want, "tile {i}, belief {stated}");
+                placed += usize::from(want.is_some());
+                refused += usize::from(fits && shown(r));
+            }
+        }
+    }
+    assert!(
+        placed > 0 && refused > 0,
+        "{placed} placed, {refused} refused"
+    );
+}
+
+/// Puts the unit of `owner` on tile `to`, out of the way of every other.
+fn move_unit(g: &mut Game, owner: i32, to: usize) -> usize {
+    let from = (0..g.tiles.len())
+        .find(|&i| {
+            g.tiles[i]
+                .unit
+                .is_some_and(|u| g.units[u as usize].owner == owner)
+        })
+        .unwrap();
+    let node = g.tiles[from].unit.unwrap();
+    g.set_unit_at(from, None);
+    g.set_unit_at(to, Some(node));
+    g.unit_mut(node as usize).coordinates = g.tiles[to].coordinates;
+    node as usize
+}
+
+/// A tile the seat sees, free of units and improvements.
+fn free_tile(g: &Game, seat: i32) -> usize {
+    (0..g.tiles.len())
+        .find(|&i| {
+            let x = &g.tiles[i];
+            x.explorers.contains(&seat) && x.unit.is_none() && x.improvement.is_none()
+        })
+        .unwrap()
+}
+
+/// An invisible unit shows only at peace with its own owner: peace with the opponent does not
+/// keep another owner's (nature's) in the world.
+#[test]
+fn an_invisible_unit_is_kept_only_at_peace_with_its_owner() {
+    let seat = 1;
+    let belief = Belief::new(121, 3);
+    for (owner, peace) in [(2, false), (2, true), (255, false), (255, true), (0, true)] {
+        let what = format!("owner {owner}, peace with the opponent {peace}");
+        let (t, mut g) = started(vec![9, 2]);
+        let to = free_tile(&g, seat);
+        let node = move_unit(&mut g, 2, to);
+        let mut invisible = engine_fast::inline::Inline::<i64, 9>::new();
+        invisible.push(3);
+        let list = g.push_effects(invisible);
+        g.unit_mut(node).effects = list;
+        g.unit_mut(node).owner = owner;
+        if peace {
+            for (me, other) in [(seat, 2), (2, seat)] {
+                let p = g.players.iter_mut().find(|p| p.action.id == me).unwrap();
+                p.known_players.push(other);
+                let r = Relation {
+                    state: PEACE,
+                    ..Relation::DEFAULT
+                };
+                p.relations.push((other, r));
+            }
+        }
+        let v = view_of(&g, &t, seat);
+        let w = determinize_game(&g, &t, seat, &belief.spec()).unwrap();
+        let kept = owner == 2 && peace;
+        assert_eq!(at(&v, "unit_kind", to) > 0, kept, "{what}: the view");
+        assert_eq!(w.tiles[to].unit.is_some(), kept, "{what}: the world");
+        assert_eq!(view_of(&w, &t, seat), v, "{what}");
+    }
+}
+
+/// The health the seat sees on an enemy unit is the world's, also above the kind's own maximum:
+/// a veteran, and a carrier showing its passenger's.
+#[test]
+fn a_visible_enemys_displayed_health_is_kept() {
+    let seat = 1;
+    let belief = Belief::new(121, 3);
+    let (t, start) = started(vec![9, 2]);
+    let kind = |name: &str| t.units.id(name).unwrap() as i32;
+    let warrior = kind("warrior");
+    for (carrier, promoted, health) in [
+        (None, 0, 100),
+        (None, 0, 1),
+        (None, 1, 150),
+        (None, 1, 141),
+        (Some(kind("transportship")), 0, 400),
+        (Some(kind("transportship")), 0, 355),
+    ] {
+        let mut g = start.clone();
+        let to = free_tile(&g, seat);
+        let node = move_unit(&mut g, 2, to);
+        let mut u = g.units[node];
+        u.kind = carrier.unwrap_or(warrior);
+        u.promotion_level = promoted;
+        u.health = health;
+        *g.unit_mut(node) = u;
+        let v = view_of(&g, &t, seat);
+        let w = determinize_game(&g, &t, seat, &belief.spec()).unwrap();
+        let what = format!("{carrier:?}, promoted {promoted}, health {health}");
+        let got = w.units[w.tiles[to].unit.unwrap() as usize];
+        assert_eq!(got.health, (health + 9) / 10 * 10, "{what}");
+        assert_eq!(view_of(&w, &t, seat), v, "{what}");
+    }
+}
+
+/// A lost city rising beside unexplored tiles reads their continents: on a board that records
+/// one continent (index 0) the rebuilt tiles must not name a second.
+#[test]
+fn a_lost_city_rises_beside_hidden_tiles_on_a_board_of_one_continent() {
+    // Aquarion, whose ruins under the open ocean are lost cities
+    let (t, mut g) = started(vec![3, 2]);
+    let seat = 1;
+    let one = g.continents().as_array().unwrap()[0].clone();
+    g.set_continents(serde_json::json!([one]));
+    let center = g.index(Xy { x: 5, y: 5 }).unwrap();
+    let w = g.width;
+    for i in 0..g.tiles.len() {
+        let c = g.tiles[i].coordinates;
+        let (dx, dy) = ((c.x - 5).abs(), (c.y - 5).abs());
+        let x = g.tile_mut(i);
+        x.continent = x.continent.map(|_| 0);
+        if dx.max(dy) <= 2 {
+            // open ocean of nobody's, of which the seat has seen the middle nine tiles
+            x.terrain = 2;
+            x.owner = 0;
+            x.capital_of = 0;
+            x.improvement = None;
+            x.resource = None;
+            x.explorers.clear();
+            if dx.max(dy) <= 1 {
+                x.explorers.push(seat);
+            }
+        }
+    }
+    let node = move_unit(&mut g, seat, center);
+    g.unit_mut(node).moved = false;
+    let proto = g
+        .tiles
+        .iter()
+        .find_map(|x| x.improvement.filter(|m| m.kind == 1))
+        .unwrap();
+    g.tile_mut(center).improvement = Some(engine_fast::state::Improvement {
+        kind: 2,
+        owner: 0,
+        founder: 0,
+        ..proto
+    });
+
+    let belief = Belief::new(g.tiles.len(), 2);
+    let mut world = determinize_game(&g, &t, seat, &belief.spec()).unwrap();
+    for x in world.tiles.iter() {
+        assert!(x.continent.is_none_or(|c| c == 0), "{:?}", x.coordinates);
+        if !g.tiles[(x.coordinates.y * w + x.coordinates.x) as usize]
+            .explorers
+            .contains(&seat)
+        {
+            assert_eq!(x.continent, None, "{:?}", x.coordinates);
+        }
+    }
+    let examine = engine_fast::menu::menu(&world, &t)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.action.kind == 14)
+        .expect("ExamineRuins");
+    engine_fast::step::advance(&mut world, &t, &examine.action).unwrap();
+    let risen = world.tiles[center].improvement.unwrap();
+    assert_eq!((risen.kind, world.tiles[center].owner), (1, seat));
+    assert_eq!(world.continents().as_array().unwrap().len(), 2);
 }

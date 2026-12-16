@@ -189,7 +189,9 @@ pub struct Fill {
     /// `Extras::moves` shows).
     pub peace_offered: Vec<i32>,
     /// Seats that are out of the game (no city left). Default: every seat is alive; a met
-    /// seat whose cities are all out of sight keeps one on an unexplored tile.
+    /// seat whose cities are all out of sight keeps one on an unexplored tile. A dead seat
+    /// whose original capital is not in sight (nor in `tiles`) has its start tile put on an
+    /// unowned, unexplored tile, which is left as it is.
     pub dead: Vec<i32>,
     /// Decisions taken so far in the game (the batch's truncation counter). Default 0.
     pub decisions: Option<u64>,
@@ -346,6 +348,15 @@ fn build(
             {
                 return Err("unknown tech in fill".into());
             }
+        }
+    }
+    for &tk in &view.tech {
+        if usize::try_from(tk)
+            .ok()
+            .and_then(|k| t.techs.get(k))
+            .is_none()
+        {
+            return Err("unknown tech in view".into());
         }
     }
     let decisions = fill.decisions.unwrap_or(0);
@@ -661,7 +672,6 @@ fn build(
         if id == NATURE {
             continue;
         }
-        pl.unlocked_tech_cache = None;
         if let Some(c) = view.colors.iter().find(|(s, _)| i32::from(*s) == id) {
             pl.color = c.1;
         }
@@ -726,6 +736,9 @@ fn build(
                 lost_capitals.push((id, k));
             }
         }
+        // a step refuses a null cache; every tech above is one the catalog knows, so the list
+        // is its own refreshed cache (`step::refresh_tech_cache`)
+        pl.unlocked_tech_cache = Some(pl.available_tech);
         let score = view.players.iter().find(|p| i32::from(p.seat) == id);
         if let Some(s) = score {
             pl.score = s.score;
@@ -789,6 +802,29 @@ fn build(
             x.capital_of = id;
             g.players[k].start_tile = x.coordinates;
         }
+    }
+    // a seat whose original capital is still not on the board: one that is out (`Fill::dead`),
+    // its capital under the fog, or one for whose city no hidden tile was left. The rules read
+    // the owner of every seat's start tile at each EndTurn (`turns::winner`), dead or not, so
+    // it needs one on the board. Best is a tile that says nothing: nobody's (so no seat is
+    // credited with the capital), unexplored (the view would show a capital it can see), not
+    // another seat's start tile, empty, away from the explored tiles. Only the player's start
+    // tile is set: the tile keeps what the view and the fill say of it.
+    for k in 0..g.players.len() {
+        let id = g.players[k].action.id;
+        if k == me || id == NATURE || g.players[k].start_tile != NULL {
+            continue;
+        }
+        let tile = (0..n).min_by_key(|&i| {
+            (
+                tiles[i].owner != 0,
+                explored[i] == 1,
+                g.players.iter().any(|p| p.start_tile == xy(i)),
+                !hidden_ok(i, &tiles),
+                adj_explored(i),
+            )
+        });
+        g.players[k].start_tile = xy(tile.ok_or("an empty board")?);
     }
     // every seat's city count, after placing any hidden cities for out-of-sight living seats
     for pl in &mut g.players {

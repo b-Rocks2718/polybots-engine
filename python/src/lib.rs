@@ -1054,6 +1054,9 @@ impl Batch {
     /// Empty a slot (cpu backend only).
     fn clear(&mut self, slot: usize) -> PyResult<()> {
         let b = self.cpu_mut("clear")?;
+        if slot >= b.len() {
+            return Err(refuse(format!("slot {slot} out of range")));
+        }
         b.clear(slot);
         Ok(())
     }

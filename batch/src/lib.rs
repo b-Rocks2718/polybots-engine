@@ -445,8 +445,8 @@ impl Batch {
     ///
     /// Where `load_view_of` builds its shadow from the mover's view alone, this edits a copy of
     /// the real game (`determinize::determinize_game`), so it keeps what the view leaves out
-    /// of the seat's own state, works for a `seat` that is not to move, and knows one opponent
-    /// (the first other seat): use `load_view_of` with more than two seats.
+    /// of the seat's own state, works for a `seat` that is not to move, and knows one opponent:
+    /// a game of more than two seats is refused (use `load_view_of`).
     pub fn determinize_slot(
         &mut self,
         src: usize,

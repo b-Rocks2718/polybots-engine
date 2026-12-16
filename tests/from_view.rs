@@ -813,6 +813,14 @@ fn malformed_view_and_fill_return_err_not_panic() {
     };
     assert!(Game::from_view(&v, &vc, &Extras::default(), &f, CATALOG, &t).is_err());
 
+    // Unknown tech in the view itself
+    for tk in [999, -1] {
+        let mut bad = v.clone();
+        bad.tech.push(tk);
+        let e = Game::from_view(&bad, &vc, &Extras::default(), &Fill::default(), CATALOG, &t);
+        assert_eq!(e.err().as_deref(), Some("unknown tech in view"));
+    }
+
     // decisions > action_limit
     let f = Fill {
         decisions: Some(u64::from(vc.action_limit) + 1),
@@ -856,4 +864,199 @@ fn malformed_view_and_fill_return_err_not_panic() {
     let parks_p = view::plane("city_parks").unwrap();
     bad.tiles[parks_p * n + bad.start_tile as usize] = 300;
     assert!(Game::from_view(&bad, &vc, &Extras::default(), &Fill::default(), CATALOG, &t).is_err());
+}
+
+/// A raw shadow (as `from_view` built it, nothing patched) plays `moves` decisions by itself:
+/// a Research where one is offered, else Moves with an EndTurn every fourth decision. Counts
+/// the kinds taken.
+fn play_on(g: &mut Game, t: &Tables, moves: usize, at: &str, taken: &mut BTreeMap<i32, usize>) {
+    for step in 0..moves {
+        if engine_fast::queries::winner(g).unwrap().is_some() {
+            break;
+        }
+        let (_, cands) = rows(g, t).unwrap_or_else(|e| panic!("{at}, step {step}: list: {e}"));
+        let of = |kind: i32| cands.iter().find(|c| c.action.kind == kind);
+        let end = of(15).filter(|_| step % 4 == 3);
+        let pick = end
+            .or_else(|| of(8))
+            .or_else(|| of(6))
+            .or_else(|| of(15))
+            // a pending choice: its rows are the whole list
+            .unwrap_or_else(|| cands.iter().find(|c| c.action.kind != 35).unwrap())
+            .action
+            .clone();
+        engine_fast::step::advance(g, t, &pick)
+            .unwrap_or_else(|e| panic!("{at}, step {step}, kind {}: {e}", pick.kind));
+        *taken.entry(pick.kind).or_default() += 1;
+    }
+}
+
+#[test]
+fn a_raw_fogged_shadow_plays_on() {
+    let t = Tables::compile(CATALOG).unwrap();
+    let mut taken = BTreeMap::new();
+    let mut shadows = 0;
+    for (k, tribes) in [vec![7, 2], vec![3, 17], vec![9, 5, 16], vec![2, 12, 4, 7]]
+        .into_iter()
+        .enumerate()
+    {
+        let config = Config {
+            rules: 124,
+            seed: 70 + k as i32,
+            size: 11 + k as i32,
+            map: 1 + k as i32,
+            mode: 4,
+            tribes,
+            action_limit: 500,
+        };
+        let mut g = reset(&config, CATALOG, &t).unwrap();
+        let vc = ViewConfig::of(&g).unwrap();
+        let mut rng = Rng(91 + k as u64);
+        for decision in 0..120 {
+            if engine_fast::queries::winner(&g).unwrap().is_some() {
+                break;
+            }
+            let (truth, cands) = rows(&g, &t).unwrap();
+            if decision % 10 == 0 {
+                let viewer = mover(&g);
+                let mut v = View::default();
+                view::write(&g, &t, viewer, &mut v).unwrap();
+                let e = embassies(&g, &v);
+                let extras = Extras {
+                    moves: Some(&truth),
+                    embassies: &e,
+                };
+                for fill in [Fill::default(), known_fill(&g, viewer)] {
+                    let mut s = Game::from_view(&v, &vc, &extras, &fill, CATALOG, &t).unwrap();
+                    for p in s.players.iter().filter(|p| p.action.id != 255) {
+                        assert_eq!(p.unlocked_tech_cache.as_ref(), Some(&p.available_tech));
+                    }
+                    let at = format!("game {k}, decision {decision}");
+                    let turn = s.current_turn;
+                    play_on(&mut s, &t, 20, &at, &mut taken);
+                    assert!(
+                        s.current_turn > turn
+                            || engine_fast::queries::winner(&s).unwrap().is_some(),
+                        "{at}: no turn passed"
+                    );
+                    shadows += 1;
+                }
+            }
+            let keep: Vec<_> = cands.iter().filter(|c| c.action.kind != 35).collect();
+            let pick = keep[rng.below(keep.len())].action.clone();
+            engine_fast::step::advance(&mut g, &t, &pick).unwrap();
+        }
+    }
+    eprintln!("{shadows} shadows, moves by kind {taken:?}");
+    assert!(shadows > 60, "{shadows}");
+    for kind in [6, 8, 15] {
+        assert!(taken.get(&kind).is_some_and(|&n| n > 50), "{taken:?}");
+    }
+}
+
+/// A seat that is out, its original capital never explored: its start tile is on the board, on
+/// a tile nobody owns, so the first EndTurn (which reads the owner of every start tile) passes.
+#[test]
+fn a_dead_seat_with_an_unexplored_capital_survives_end_turn() {
+    let t = Tables::compile(CATALOG).unwrap();
+    let config = Config {
+        rules: 124,
+        seed: 42,
+        size: 11,
+        map: 2,
+        mode: 4,
+        tribes: vec![17, 2, 7, 9],
+        action_limit: 500,
+    };
+    let g = reset(&config, CATALOG, &t).unwrap();
+    let vc = ViewConfig::of(&g).unwrap();
+    let mut v = View::default();
+    view::write(&g, &t, 1, &mut v).unwrap();
+    let n = v.width as usize * v.height as usize;
+    let explored = view::plane("explored").unwrap() * n;
+    let ended = |s: &mut Game, at: &str| {
+        let (_, cands) = rows(s, &t).unwrap();
+        let end = cands.iter().find(|c| c.action.kind == 15).unwrap();
+        engine_fast::step::advance(s, &t, &end.action).unwrap_or_else(|e| panic!("{at}: {e}"));
+    };
+    for dead in [vec![2], vec![3], vec![2, 4], vec![3, 4]] {
+        let at = format!("dead {dead:?}");
+        let fill = Fill {
+            dead: dead.clone(),
+            ..Fill::default()
+        };
+        let mut s = Game::from_view(&v, &vc, &Extras::default(), &fill, CATALOG, &t).unwrap();
+        let mut starts = Vec::new();
+        for &id in &dead {
+            let p = s.player(id).unwrap();
+            assert_eq!(p.cities, 0, "{at}");
+            let i = s.index(p.start_tile).expect("a start tile on the board");
+            assert_eq!(s.tiles[i].owner, 0, "{at}: owned start tile");
+            assert_eq!(s.tiles[i].capital_of, 0, "{at}: the tile is left as it was");
+            assert_eq!(v.tiles[explored + i], 0, "{at}: a tile the viewer sees");
+            starts.push(i);
+        }
+        starts.dedup();
+        assert_eq!(starts.len(), dead.len(), "{at}: a tile each");
+        // the view is the one it was built from
+        let mut back = View::default();
+        view::write(&s, &t, 1, &mut back).unwrap();
+        assert!(back == v, "{at}: {}", view_difference(&v, &back));
+        // two rounds: the dead seats get no turn and win nothing
+        for turn in 0..2 * (4 - dead.len()) {
+            assert!(!dead.contains(&mover(&s)), "{at}: a dead seat to move");
+            ended(&mut s, &format!("{at}, turn {turn}"));
+            assert_eq!(engine_fast::queries::winner(&s).unwrap(), None, "{at}");
+            for &id in &dead {
+                assert_eq!(s.player(id).unwrap().capital_count_cache, 0, "{at}");
+            }
+        }
+        assert_eq!(mover(&s), 1, "{at}");
+    }
+    // with every other seat out, the EndTurn ends the game
+    let fill = Fill {
+        dead: vec![2, 3, 4],
+        ..Fill::default()
+    };
+    let mut s = Game::from_view(&v, &vc, &Extras::default(), &fill, CATALOG, &t).unwrap();
+    ended(&mut s, "all dead");
+    assert_eq!(engine_fast::queries::winner(&s).unwrap(), Some(1));
+
+    // no unowned tile under the fog, or none unexplored at all: still a tile of the board
+    let claimed = Fill {
+        dead: vec![2],
+        tiles: Some(vec![
+            TileFill {
+                terrain: 3,
+                owner: 3,
+                ..TileFill::default()
+            };
+            n
+        ]),
+        ..Fill::default()
+    };
+    let mut s = Game::from_view(&v, &vc, &Extras::default(), &claimed, CATALOG, &t).unwrap();
+    ended(&mut s, "every hidden tile owned");
+    let mut open = v.clone();
+    for i in (0..n).filter(|&i| v.tiles[explored + i] == 0) {
+        for p in 0..view::TILE_PLANES.len() {
+            open.tiles[p * n + i] = 0;
+        }
+        open.tiles[explored + i] = 1;
+        open.tiles[view::plane("terrain").unwrap() * n + i] = 3;
+        open.tiles[view::plane("ruling_city").unwrap() * n + i] = -1;
+    }
+    for dead in [vec![2], vec![]] {
+        // (a seat called alive with no city to be seen and nowhere to hide one is out too)
+        let fill = Fill {
+            dead,
+            ..Fill::default()
+        };
+        let mut s = Game::from_view(&open, &vc, &Extras::default(), &fill, CATALOG, &t).unwrap();
+        for id in 2..=4 {
+            let start = s.player(id).unwrap().start_tile;
+            assert_eq!(s.tile(start).expect("on the board").owner, 0, "seat {id}");
+        }
+        ended(&mut s, "explored board");
+    }
 }

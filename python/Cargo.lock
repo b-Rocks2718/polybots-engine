@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "engine-fast-python"
-version = "0.3.0"
+version = "0.3.0+m3"
 dependencies = [
  "engine-fast",
  "engine-fast-batch",

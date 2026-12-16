@@ -37,7 +37,17 @@ Further reading:
 
 ## Quick start
 
-Install a built Python package (Python 3.11 or later). From the repository's release:
+This fork (version `0.3.0+m3`) adds search calls (`copy_slots`, `snapshot`, `load_view`,
+`max_moves`, ...) that upstream's packages do not have: build it from source. From a clone of
+the repository, in its top folder (needs a Rust toolchain):
+
+    pip install ./python                                  # CPU
+    cd python && maturin build --release --features cuda  # CPU and GPU; needs CUDA 12's nvcc
+
+The second command writes `engine_fast-0.3.0+m3-cp311-abi3-*.whl` under `python/target/wheels/`.
+No built wheel is kept in this repository.
+
+Upstream's release has built packages of 0.2.0, without those calls (Python 3.11 or later):
 
 Windows x86_64:
 
@@ -55,11 +65,6 @@ macOS, Intel:
 
     pip install https://github.com/polybots-dev/polybots-engine/releases/download/v0.2.0/engine_fast-0.2.0-cp311-abi3-macosx_11_0_x86_64.whl
 
-From a clone of the repository, in its top folder:
-
-    pip install wheels/cuda/engine_fast-0.3.0-cp311-abi3-linux_x86_64.whl         # Linux x86_64, CPU and GPU (0.3.0)
-    pip install ./python                                                         # build 0.3.0 from source (needs Rust)
-
 - The release's wheels (with their SHA-256 in its `SHA256SUMS`) are built and tested by
   `.github/workflows/wheels.yml` on GitHub's machines. Each was installed on a clean machine and
   ran the package tests and this README's example with no game data: Windows Server 2025 with
@@ -70,14 +75,11 @@ From a clone of the repository, in its top folder:
   22.04's own Python is 3.10: install `python3.11` and `python3.11-venv` with apt (its
   `python3.11` is 3.11.0rc1, on which the tests pass), make a venv with
   `python3.11 -m venv venv`, and use the venv's `pip`.
-- The CUDA wheel in `wheels/cuda/` was built on Ubuntu 24.04 (glibc 2.39) and is not a
-  manylinux wheel: on a Linux with an older glibc it may install but fail to import.
-- The CUDA wheel is built for GPU architecture `sm_86` (compute capability 8.6: the RTX 30
-  series, A10, A40) with CUDA 12, tested on an RTX 3090, and needs an NVIDIA driver for CUDA
-  12. It carries no PTX, so by CUDA's rules it runs only on compute capability 8.6 to 8.9 (8.9,
-  the RTX 40 series, is untested). For another GPU, an A100 (8.0) for example, build from
-  source with `EF_CUDA_ARCH` (see [Build and test](#build-and-test)).
-- Anywhere else, or to build from source (it needs a Rust toolchain): `pip install ./python`.
+- A CUDA wheel you build needs an NVIDIA driver for CUDA 12 and a glibc at least as new as the
+  build machine's. By default it is built for GPU architecture `sm_86` and carries no PTX, so by
+  CUDA's rules it runs only on compute capability 8.6 to 8.9 (the RTX 30 and 40 series, A10,
+  A40). For another GPU, an A100 (8.0) for example, set `EF_CUDA_ARCH` (see
+  [Build and test](#build-and-test)).
 
 Play 64 two-player games on an 11 x 11 board with random moves:
 
@@ -146,7 +148,6 @@ game's state names the rule file it was made with and its SHA-256 (`game.rules`)
 | `gpu/kernel/` | the rules in C, built for the host and for CUDA |
 | `python/` | the Python package `engine_fast` (built with maturin) |
 | `rules/` | the rule data, in the engine's own format |
-| `wheels/` | built Python packages: `cuda/` (Linux x86_64, `sm_86`; upstream's 0.3.0 build, without this fork's search calls); the other platforms' are the release's |
 | `.github/workflows/wheels.yml` | builds the Windows, Linux (manylinux) and Intel macOS wheels and tests each on a clean machine; run it from the Actions tab |
 
 `ARCHITECTURE.md` has a file-by-file map.
@@ -201,6 +202,9 @@ package. `ARCHITECTURE.md` lists what each one shows.
 
 ## Changes
 
+- **0.3.0+m3:** this fork's build of 0.3.0, with the search calls (`clone_slot`, `copy_slots`,
+  `snapshot`, `restore`, `load_state`, `load_view`) and `max_moves`. Upstream's bundled 0.3.0
+  CUDA wheel, which lacks them, is not kept here.
 - **0.3.0:** new optional output `hidden_enemy_nearby`, on both CPU and GPU backends
   ([python/README.md](python/README.md#optional-outputs)): `1` on each of the player to move's own
   units adjacent to an invisible hostile unit (the game's eye/detect indicator for Cloaks and

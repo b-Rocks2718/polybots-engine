@@ -160,10 +160,10 @@ partial rules.
 - **Two ways to a search root.** `load_view_of` (`src/from_view.rs`) builds a new game from the
   mover's view alone, so nothing hidden can reach it, for two to four seats, on both backends.
   `determinize_slot` (`batch/src/determinize.rs`, from upstream 0.3.0, CPU only) edits a copy of
-  the real game. It is stated for one opponent: with more than two seats the others keep their
-  real stars, technologies and start tile. The copy also keeps the real game's start
-  configuration (its map seed) and recorded continents, which `export_state` writes out. The
-  caller's belief must hold the ruins the view hints at, and a lighthouse's explorers are lost.
+  the real game. It knows one opponent, so it refuses a game of more than two seats. The copy
+  also keeps the real game's start configuration (its map seed) and recorded continents, which
+  `export_state` writes out. The caller's belief must hold the ruins the view hints at, and a
+  lighthouse's explorers are lost.
 - **`hidden_enemy_nearby` in a shadow.** The plane reads invisible units, which the view leaves
   out, so in a slot made by `load_view_of` it is 0 on all the mover's units even where the real
   game warns. Read it from the real slot; to bring a warning into the shadow, name the hidden
@@ -225,9 +225,9 @@ distributed.
 | `tests/move_admission.rs` | a move outside the legal list is refused and leaves the game unchanged |
 | `tests/step_allocations.rs` | the step allocates no heap memory per action in the common cases |
 | `tests/mangrove.rs` | a board feature no rule makes is refused on import |
-| `tests/from_view.rs` | the shadow game rebuilds the legal list of the player to move exactly from a fully explored view, at every decision of seeded games and (`--ignored`, needs the records) of 200 replayed Arena games; fogged views are measured and their misses classified |
-| `batch/tests/search.rs` | a cloned, copied, restored or loaded slot equals its source in every observable and plays in step with it; writing to a copy never changes its source; a shadow of a seat's view offers that seat's legal list, and shows the hidden-enemy warning only for units its fill names |
-| `batch/tests/determinize.rs` | a determinized slot shows the seat's view (but for a lighthouse's explorers), leaves its source as it was and plays on; a shadow can be built from it |
+| `tests/from_view.rs` | the shadow game rebuilds the legal list of the player to move exactly from a fully explored view, at every decision of seeded games and (`--ignored`, needs the records) of 200 replayed Arena games; fogged views are measured and their misses classified; a fogged shadow plays on by itself, also with a dead seat whose capital is out of sight |
+| `batch/tests/search.rs` | a cloned, copied, restored or loaded slot equals its source in every observable and plays in step with it; writing to a copy never changes its source; a shadow of a seat's view offers that seat's legal list, plays on by itself, and shows the hidden-enemy warning only for units its fill names |
+| `batch/tests/determinize.rs` | a determinized slot shows the seat's view (but for a lighthouse's explorers), leaves its source as it was and plays on; a hidden resource, present or absent, changes nothing in it, and an invisible unit is left out; more than two seats are refused; a shadow can be built from it |
 | `batch/tests/matches_single_games.rs` | the batch plays each game exactly as the single-game calls do, at any number of threads |
 | `batch/tests/outputs.rs` | each output equals its query at every decision; maximum health and the progression lists also equal a second statement of their rule |
 | `batch/tests/other_view.rs`, `gpu/tests/other_view.rs` | the other seat's view is the view of the player the turn passes to next, dead players skipped unless every other player is dead; the GPU's equals the CPU batch's |

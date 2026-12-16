@@ -217,6 +217,8 @@ class SearchTest(unittest.TestCase):
             assert_slots_equal(self, batch, 0, batch, k, f"slot {k}")
         with self.assertRaises(ValueError):
             batch.clone_slots(0, [4])
+        with self.assertRaises(ValueError):
+            batch.clear(4)
         _, scalars, _, tech = batch.views()
         seat = int(scalars[0, engine_fast.SCALAR_FIELDS.index("viewer")])
         zero = np.zeros(121, np.int16)

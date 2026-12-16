@@ -5,6 +5,9 @@
 //! replacing every hidden part of the state (unexplored tiles, unrevealed resources, invisible
 //! enemy units, hidden enemy city internals, opponent stars/techs/score, unit IDs, memory, and
 //! RNG seeds) strictly from caller-supplied belief samples and a fresh `rng_seed`.
+//!
+//! The belief describes one opponent, so a game of more than two seats is refused: its other
+//! seats would keep their real hidden state.
 
 use std::sync::Arc;
 
@@ -54,21 +57,20 @@ fn valid_terrain(raw: i16) -> i32 {
     }
 }
 
-fn valid_resource_for_terrain(raw: i16, terrain: i32) -> Option<i32> {
+/// The sampled resource `raw` if the catalog lets its kind sit on `terrain`.
+fn valid_resource_for_terrain(tables: &Tables, raw: i16, terrain: i32) -> Option<i32> {
     let r = i32::from(raw);
     if r <= 0 {
         return None;
     }
-    // Standard rules-124 resource terrain compatibility
-    let ok = match r {
-        1 => terrain == TERRAIN_FOREST,                    // Game
-        2 | 3 => terrain == TERRAIN_FIELD,                 // Fruit, Crop
-        4 => terrain == TERRAIN_MOUNTAIN,                  // Metal
-        5 => terrain == TERRAIN_WATER,                     // Fish
-        6 => terrain == TERRAIN_OCEAN,                     // Whale
-        _ => false,
-    };
-    ok.then_some(r)
+    let allowed = &tables
+        .resources
+        .get(r as usize)?
+        .resource_terrain_requirements;
+    allowed
+        .iter()
+        .any(|name| tables.terrain.id(name).is_ok_and(|id| id as i32 == terrain))
+        .then_some(r)
 }
 
 fn valid_improvement_for_terrain(imp: i32, terrain: i32) -> bool {
@@ -130,7 +132,8 @@ fn blank_tile(c: Xy, terrain: i32) -> Tile {
         unit: None,
         has_road: false,
         has_route: false,
-        continent: Some(1),
+        // none: an index into the board's recorded continents may name one that is not there
+        continent: None,
         had_route: false,
         last_population_check: 0,
         available_population: 0,
@@ -147,6 +150,16 @@ pub fn determinize_game(
     seat: i32,
     spec: &DeterminizeSpec<'_>,
 ) -> Result<Game, String> {
+    let playable = src
+        .players
+        .iter()
+        .filter(|p| p.action.id != 0 && p.action.id != 255)
+        .count();
+    if playable > 2 {
+        return Err(format!(
+            "determinize knows one opponent: the game has {playable} seats (use load_view_of)"
+        ));
+    }
     let n = src.tiles.len();
     let width = src.width as usize;
     if width == 0 || n == 0 || n % width != 0 {
@@ -184,7 +197,6 @@ pub fn determinize_game(
     let seat_rel_opp = opp_id
         .and_then(|oid| seat_player.relation(oid).copied())
         .unwrap_or(Relation::DEFAULT);
-    let at_peace_opp = seat_rel_opp.state == PEACE;
 
     let mut g = src.clone();
 
@@ -249,24 +261,26 @@ pub fn determinize_game(
                 passenger: pass,
             });
         } else {
-            // Strip invisible enemy units unless at peace (exact view.rs visibility rule)
-            let is_invisible = fx.contains(&INVISIBLE);
-            if is_invisible && !at_peace_opp {
+            // Strip an invisible unit unless the seat is at peace with that unit's own owner
+            // (exact view.rs visibility rule; the owner need not be the opponent)
+            let at_peace = u.owner != 0
+                && seat_player
+                    .relation(u.owner)
+                    .is_some_and(|r| r.state == PEACE);
+            if fx.contains(&INVISIBLE) && !at_peace {
                 continue;
             }
-            // Keep strictly public enemy unit fields (normalize sub-HP & hidden fields)
+            // Keep strictly public enemy unit fields (normalize sub-HP & hidden fields). The
+            // health is the top of the displayed band, with no cap at the kind's maximum: a
+            // veteran's is higher, and a carrier shows its (hidden) passenger's
             let disp_hp = ((u.health as u16).div_ceil(10) as i32) * 10;
-            let max_hp = tables
-                .units
-                .get(u.kind as usize)
-                .map_or(100, |d| d.health);
             let mut clean = *u;
             clean.leader = 0;
             clean.follower = 0;
             clean.previous_turn_end_coordinates = clean.coordinates;
             clean.home = NULL_XY;
             clean.passenger = None;
-            clean.health = disp_hp.clamp(10, max_hp.max(10));
+            clean.health = disp_hp;
             clean.moved = false;
             clean.attacked = false;
             clean.direction = 0;
@@ -310,13 +324,16 @@ pub fn determinize_game(
                 tile.unit = None;
                 tile.explorers.clear();
                 tile.explorers.push(seat);
-                // Strip unrevealed resources on explored tiles without improvements
+                // What the seat sees on an explored tile without an improvement is a resource
+                // of a kind its tech reveals, or nothing. Where it sees nothing the belief
+                // alone decides, whether or not the real tile hides a resource; a belief of a
+                // kind the seat would see there contradicts its view and counts as none.
                 if tile.improvement.is_none() {
-                    if let Some(r) = tile.resource {
-                        let visible = (0..32).contains(&r) && ((revealed_res >> r) & 1) == 1;
-                        if !visible {
-                            tile.resource = valid_resource_for_terrain(spec.resource[i], tile.terrain);
-                        }
+                    let shown = |r: i32| (0..32).contains(&r) && ((revealed_res >> r) & 1) == 1;
+                    if !tile.resource.is_some_and(shown) {
+                        tile.resource =
+                            valid_resource_for_terrain(tables, spec.resource[i], tile.terrain)
+                                .filter(|&r| !shown(r));
                     }
                 } else {
                     // Resources under improvements are hidden from seat; strip to avoid Destroy leak
@@ -383,7 +400,7 @@ pub fn determinize_game(
                     tile.improvement = Some(make_improvement(RUIN, 0, 1));
                 }
                 if tile.improvement.is_none() {
-                    tile.resource = valid_resource_for_terrain(spec.resource[i], terr);
+                    tile.resource = valid_resource_for_terrain(tables, spec.resource[i], terr);
                 }
                 tiles[i] = tile;
             }
