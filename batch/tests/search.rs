@@ -5,8 +5,9 @@
 //! both take the same moves; writing to a copy never changes its source.
 
 use engine_fast::contract;
-use engine_fast::from_view::Fill;
+use engine_fast::from_view::{Fill, UnitFill};
 use engine_fast::reset::Config;
+use engine_fast_batch::outputs::Plane;
 use engine_fast_batch::{Applied, Batch, Status, SKIP};
 
 const CATALOG: &str = include_str!("../../rules/rules-124.json");
@@ -325,4 +326,96 @@ fn a_shadow_of_a_seats_view_offers_its_legal_list() {
     assert!(e.load_view_of(0, 1, &Fill::default()).is_err());
     assert!(c.load_view_of(0, 2 * n, &Fill::default()).is_err());
     assert!(c.load_view_of(2 * n, 0, &Fill::default()).is_err());
+}
+
+/// `g` with every unit of a seat the mover is not at peace with made invisible, and those units
+/// as a belief would state them.
+fn with_hidden_enemies(g: &engine_fast::state::Game) -> (engine_fast::state::Game, Vec<UnitFill>) {
+    let mut g = g.clone();
+    let viewer = g.players[g.current_player_index as usize].action.id;
+    let mut invisible = engine_fast::inline::Inline::<i64, 9>::new();
+    invisible.push(3);
+    let list = g.push_effects(invisible);
+    let mut units = Vec::new();
+    for tile in 0..g.tiles.len() {
+        let Some(node) = g.tiles[tile].unit else {
+            continue;
+        };
+        let u = g.units[node as usize];
+        let peace = g
+            .player(viewer)
+            .unwrap()
+            .relation(u.owner)
+            .is_some_and(|r| r.state == engine_fast::state::PEACE);
+        if u.owner == viewer || u.owner == 255 || peace {
+            continue;
+        }
+        g.unit_mut(node as usize).effects = list;
+        units.push(UnitFill {
+            tile,
+            kind: u.kind,
+            owner: u.owner,
+            effects: 1 << 3,
+            ..UnitFill::default()
+        });
+    }
+    (g, units)
+}
+
+/// `hidden_enemy_nearby` reads units the view does not show. A copied, restored or reloaded slot
+/// keeps it; a shadow of the view holds no such unit, so its plane is 0 on the mover's units
+/// whatever the source's says (nothing hidden reaches the shadow), until the fill states the
+/// hidden units, which brings back the source's plane.
+#[test]
+fn the_hidden_enemy_warning_survives_copies_and_reaches_a_shadow_only_by_its_fill() {
+    let n = 12;
+    let mut b = played(n, 0, 61);
+    let mut c = Batch::new(CATALOG, 4, 1).unwrap();
+    let mut rng = Rng(67);
+    let mut applied = vec![Applied::Skipped; n];
+    let near = |c: &Batch, k: usize| c.plane(k, Plane::HiddenEnemyNearby).unwrap().unwrap();
+    let mut warned = 0;
+    for round in 0..16 {
+        for k in 0..n {
+            if b.status(k) != Status::Playing {
+                continue;
+            }
+            let at = format!("round {round}, slot {k}");
+            let (g, hidden) = with_hidden_enemies(b.game(k).unwrap());
+            let base = known_fill(&g);
+            c.load_game(0, g).unwrap();
+            assert_eq!(c.status(0), Status::Playing, "{at}");
+            let real = near(&c, 0);
+            warned += real.iter().filter(|&&v| v == 1).count();
+
+            c.clone_slot(0, &[1]).unwrap();
+            assert_eq!(near(&c, 1), real, "{at}: copy");
+            let saved = c.snapshot(0).unwrap();
+            c.clear(1);
+            c.restore(1, &saved).unwrap();
+            assert_eq!(near(&c, 1), real, "{at}: restored");
+            let state = c.export_state(0).unwrap();
+            c.load_state(1, &state).unwrap();
+            assert_eq!(near(&c, 1), real, "{at}: loaded state");
+
+            c.load_view_of(2, 0, &base).unwrap();
+            assert_eq!(c.status(2), Status::Playing, "{at}: {}", c.reason(2));
+            let silent: Vec<i16> = real.iter().map(|&v| v.min(0)).collect();
+            assert_eq!(near(&c, 2), silent, "{at}: shadow without the hidden units");
+            let told = Fill {
+                units: hidden,
+                ..base
+            };
+            c.load_view_of(3, 0, &told).unwrap();
+            assert_eq!(c.status(3), Status::Playing, "{at}: {}", c.reason(3));
+            assert_eq!(near(&c, 3), real, "{at}: shadow told of the hidden units");
+            assert_eq!(c.view(3), c.view(0), "{at}: the view stays the seat's");
+        }
+        for _ in 0..20 {
+            let m = moves(&b, &mut rng);
+            b.step(&m, &mut applied).unwrap();
+        }
+    }
+    assert!(warned > 0, "no warning seen");
+    eprintln!("{warned} warnings");
 }

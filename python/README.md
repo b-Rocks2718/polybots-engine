@@ -46,6 +46,9 @@ The repository's `wheels/` folder has the 0.3.0 Linux CUDA wheel; from the repos
 
     pip install wheels/cuda/engine_fast-0.3.0-cp311-abi3-linux_x86_64.whl         # Linux x86_64, CPU and GPU (0.3.0)
 
+That wheel is upstream's build: it has none of this fork's search calls (`copy_slots`,
+`snapshot`, `load_view`, `max_moves`, ...). Build from source for those.
+
 The release's Linux wheels need glibc 2.28 or later (Ubuntu 22.04: use its `python3.11`
 package, since its own Python is 3.10). The CUDA wheel is not a manylinux wheel (built with
 glibc 2.39) and runs on GPUs of compute capability 8.6 to 8.9 only, with a driver for CUDA 12.
@@ -150,7 +153,12 @@ snapshots stay in device memory.
   shadow's legal moves equal `src`'s wherever they read only what the view shows and the fill
   states: always for a fully explored board, and about 96 % of Arena decisions under fog
   with the default fill (a bridge's far bank and hidden units next to explored tiles are the
-  misses).
+  misses). `hidden_enemy_nearby` is 0 on the player's units in a shadow, whatever `src` shows,
+  unless `units` names the hidden unit (effects bit 3, so 8): read the warning from `src`.
+- `clear(slot)` empties a slot, `clone_slots(src, dsts)` is upstream's `clone_slot` (a repeated
+  destination or the source itself is accepted), and `determinize_slot(src, dst, seat, ...)`
+  is upstream's belief determinizer, for games of two seats (`ARCHITECTURE.md` compares it with
+  `load_view`). These three are on the cpu backend only.
 
 ```python
 batch.clone_slot(0, np.arange(1, 64))       # 63 copies of a search root

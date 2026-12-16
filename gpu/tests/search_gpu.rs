@@ -7,7 +7,9 @@
 //! speed, which other GPU users share the device with.
 #![cfg(feature = "cuda")]
 
+use engine_fast::from_view::Fill;
 use engine_fast::reset::Config;
+use engine_fast_batch::outputs::Plane;
 use engine_fast_batch::{Applied, Batch, Status, SKIP};
 use engine_fast_gpu::batch::GpuBatch;
 use engine_fast_gpu::device::{peek, Buffer, Exports, Outputs};
@@ -440,4 +442,65 @@ fn a_list_past_its_capacity_stops_its_game_alone() {
     }
     println!("{full} of {n} games outgrew 128 rows; the longest list kept: {longest}");
     assert!(full > 0, "no list outgrew 128 rows");
+}
+
+/// Random play makes no unit invisible, so `hidden_enemy_nearby` is never 1 in the tests above:
+/// here every unit of another seat is made so. The device's plane equals the CPU batch's after
+/// a load, a copy, a restore (also over a slot that showed no warning) and in a shadow, where it
+/// is 0 on the mover's units (the view holds no hidden unit).
+#[test]
+fn the_hidden_enemy_warning_follows_loads_copies_and_restores_on_the_device() {
+    let n = 12;
+    let (mut src, _) = played(n, 11, n, 0, Outputs::default());
+    let mut cpu = Batch::new(CATALOG, 4, 1).unwrap();
+    let outputs = Outputs::named(&["hidden_enemy_nearby"]).unwrap();
+    let mut gpu = GpuBatch::with_outputs(CATALOG, 4, 1, 11, outputs).unwrap();
+    let plane = Plane::HiddenEnemyNearby;
+    let mut rng = Rng(67);
+    let mut warned = 0;
+    for round in 0..12 {
+        for k in 0..n {
+            if src.status(k) != Status::Playing {
+                continue;
+            }
+            let mut g = src.game(k).unwrap().clone();
+            let viewer = g.players[g.current_player_index as usize].action.id;
+            let mut invisible = engine_fast::inline::Inline::<i64, 9>::new();
+            invisible.push(3);
+            let list = g.push_effects(invisible);
+            for u in 0..g.units.len() {
+                if g.units[u].owner != viewer {
+                    g.unit_mut(u).effects = list;
+                }
+            }
+            let fill = Fill::default();
+            cpu.load_game(0, g.clone()).unwrap();
+            gpu.load_game(0, g).unwrap();
+            let snap = gpu.snapshot(&[0]).unwrap();
+            cpu.clone_slot(0, &[1, 3]).unwrap();
+            gpu.clone_slot(0, &[1]).unwrap();
+            cpu.load_view_of(2, 0, &fill).unwrap();
+            gpu.load_view_of(2, 0, &fill).unwrap();
+            gpu.load_view_of(3, 0, &fill).unwrap();
+            gpu.restore(&snap, &[3], &[0]).unwrap();
+            for slot in 0..4 {
+                let want = cpu.plane(slot, plane).unwrap();
+                let at = format!("round {round}, game {k}, slot {slot}");
+                assert!(want.is_some(), "{at}");
+                assert_eq!(gpu.plane(slot, plane).unwrap(), want, "{at}");
+                let ones = want.unwrap().iter().filter(|&&v| v == 1).count();
+                if slot == 2 {
+                    assert_eq!(ones, 0, "{at}: a hidden unit reached the shadow");
+                } else {
+                    warned += ones;
+                }
+            }
+        }
+        let mut applied = vec![Applied::Skipped; n];
+        for _ in 0..20 {
+            let m = moves(&src, &mut rng, &[]);
+            src.step(&m, &mut applied).unwrap();
+        }
+    }
+    assert!(warned > 0, "no warning seen");
 }

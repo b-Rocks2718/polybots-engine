@@ -146,7 +146,7 @@ game's state names the rule file it was made with and its SHA-256 (`game.rules`)
 | `gpu/kernel/` | the rules in C, built for the host and for CUDA |
 | `python/` | the Python package `engine_fast` (built with maturin) |
 | `rules/` | the rule data, in the engine's own format |
-| `wheels/` | built Python packages: `macos/` (arm64) and `cuda/` (Linux x86_64, `sm_86`); the other platforms' are the release's |
+| `wheels/` | built Python packages: `cuda/` (Linux x86_64, `sm_86`; upstream's 0.3.0 build, without this fork's search calls); the other platforms' are the release's |
 | `.github/workflows/wheels.yml` | builds the Windows, Linux (manylinux) and Intel macOS wheels and tests each on a clean machine; run it from the Actions tab |
 
 `ARCHITECTURE.md` has a file-by-file map.

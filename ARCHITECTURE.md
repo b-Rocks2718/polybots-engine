@@ -84,7 +84,8 @@ This file goes from the top down:
 | --- | --- |
 | `frame/src/lib.rs` | value types shared by the crates: coordinates, actions, legal-list entries, attack previews |
 | `batch/src/lib.rs` | `Batch`: slots, `reset`, `step`, statuses, legal moves and views |
-| `batch/src/outputs.rs` | the batch's optional outputs (attack previews, a unit panel's defence, maximum health, movement and attack modifier, income, city work, units, siege and score, border edges, the progression lists, the other seat's view) and stepping by action-table slot |
+| `batch/src/outputs.rs` | the batch's optional outputs (attack previews, a unit panel's defence, maximum health, movement and attack modifier, income, city work, units, siege and score, border edges, the hidden-enemy warning, the progression lists, the other seat's view) and stepping by action-table slot |
+| `batch/src/determinize.rs` | upstream's belief determinizer: a copy of a real game with one opponent's hidden state replaced from sampled arrays |
 | `batch/src/table.rs` | the action table: its layout (`SCHEMA`), encoding a legal move to a slot and back, the legal mask |
 | `batch/src/bin/batch_bench.rs`, `table_check.rs` | CPU throughput benchmark; the action table's coverage over random games |
 | `gpu/kernel/` | the rules in C: one header per area, mirroring `src/` (`step.h`, `menu.h`, `view.h`, ...); `twin.c` builds them for the host, `device.cu` for CUDA |
@@ -156,6 +157,17 @@ partial rules.
   config, extras, fill)` puts in the shadow game `Game::from_view` builds from one seat's
   view, and `load_view_of(dst, src, fill)` the shadow of what the player to move in `src`
   sees. A copied, restored or loaded slot plays exactly as the slot or game it came from.
+- **Two ways to a search root.** `load_view_of` (`src/from_view.rs`) builds a new game from the
+  mover's view alone, so nothing hidden can reach it, for two to four seats, on both backends.
+  `determinize_slot` (`batch/src/determinize.rs`, from upstream 0.3.0, CPU only) edits a copy of
+  the real game. It is stated for one opponent: with more than two seats the others keep their
+  real stars, technologies and start tile. The copy also keeps the real game's start
+  configuration (its map seed) and recorded continents, which `export_state` writes out. The
+  caller's belief must hold the ruins the view hints at, and a lighthouse's explorers are lost.
+- **`hidden_enemy_nearby` in a shadow.** The plane reads invisible units, which the view leaves
+  out, so in a slot made by `load_view_of` it is 0 on all the mover's units even where the real
+  game warns. Read it from the real slot; to bring a warning into the shadow, name the hidden
+  unit in the fill (`Fill::units`, effect bit 3).
 
 ## 6. The GPU backend
 
@@ -214,7 +226,8 @@ distributed.
 | `tests/step_allocations.rs` | the step allocates no heap memory per action in the common cases |
 | `tests/mangrove.rs` | a board feature no rule makes is refused on import |
 | `tests/from_view.rs` | the shadow game rebuilds the legal list of the player to move exactly from a fully explored view, at every decision of seeded games and (`--ignored`, needs the records) of 200 replayed Arena games; fogged views are measured and their misses classified |
-| `batch/tests/search.rs` | a cloned, copied, restored or loaded slot equals its source in every observable and plays in step with it; writing to a copy never changes its source; a shadow of a seat's view offers that seat's legal list |
+| `batch/tests/search.rs` | a cloned, copied, restored or loaded slot equals its source in every observable and plays in step with it; writing to a copy never changes its source; a shadow of a seat's view offers that seat's legal list, and shows the hidden-enemy warning only for units its fill names |
+| `batch/tests/determinize.rs` | a determinized slot shows the seat's view (but for a lighthouse's explorers), leaves its source as it was and plays on; a shadow can be built from it |
 | `batch/tests/matches_single_games.rs` | the batch plays each game exactly as the single-game calls do, at any number of threads |
 | `batch/tests/outputs.rs` | each output equals its query at every decision; maximum health and the progression lists also equal a second statement of their rule |
 | `batch/tests/other_view.rs`, `gpu/tests/other_view.rs` | the other seat's view is the view of the player the turn passes to next, dead players skipped unless every other player is dead; the GPU's equals the CPU batch's |

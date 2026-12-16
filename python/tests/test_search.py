@@ -178,6 +178,57 @@ class SearchTest(unittest.TestCase):
             with self.assertRaises(ValueError):  # an empty source
                 engine_fast.Batch(games=2, backend=backend).load_view(0, 1)
 
+    def test_the_hidden_enemy_output_beside_copies_and_shadows(self):
+        for backend in BACKENDS:
+            batch = engine_fast.Batch(games=4, backend=backend, outputs=("hidden_enemy_nearby",))
+            batch.reset([0], [901], [7, 3], map=3, action_limit=500)
+            rng = np.random.default_rng(4)
+            warned = 0
+            for _ in range(150):
+                batch.step(np.where(np.arange(4) == 0, choose(batch, rng), engine_fast.SKIP))
+                if batch.status()[0] != 1:
+                    break
+                # every unit of the other seat made invisible (effect 3), in slot 1
+                state = json.loads(batch.export_state(0))
+                viewer = int(batch.views()[1][0, engine_fast.SCALAR_FIELDS.index("viewer")])
+                graph = state["game"]["state"]["unit_graph"]
+                graph["effect_lists"].append([3])
+                for unit in graph["units"]:
+                    if unit["owner"] != viewer:
+                        unit["effects"] = len(graph["effect_lists"]) - 1
+                batch.load_state(1, json.dumps(state))
+                batch.clone_slot(1, [2])
+                batch.load_view(3, 1)
+                near = batch.hidden_enemy_nearby()
+                self.assertTrue((batch.status()[1:] == 1).all())
+                np.testing.assert_array_equal(near[2], near[1])
+                # a shadow of the view holds no hidden unit: no warning, and nothing leaks
+                np.testing.assert_array_equal(near[3], np.minimum(near[1], 0))
+                warned += int((near[1] == 1).sum())
+            self.assertGreater(warned, 0, backend)
+
+    def test_clear_clone_slots_and_determinize_slot_on_the_cpu_backend(self):
+        batch = started("cpu", games=4)
+        root = batch.export_state(0)
+        batch.clear(1)
+        self.assertEqual(batch.status()[1], 0)
+        batch.clone_slots(0, [1, 0, 2, 1])  # the source and a repeat are accepted
+        for k in (1, 2):
+            assert_slots_equal(self, batch, 0, batch, k, f"slot {k}")
+        with self.assertRaises(ValueError):
+            batch.clone_slots(0, [4])
+        _, scalars, _, tech = batch.views()
+        seat = int(scalars[0, engine_fast.SCALAR_FIELDS.index("viewer")])
+        zero = np.zeros(121, np.int16)
+        belief = [np.full(121, 3, np.int16)] + [zero] * 7 + [np.zeros(tech.shape[1], np.uint8)]
+        batch.determinize_slot(0, 3, seat, *belief, opp_stars=3, opp_score=0, rng_seed=1)
+        self.assertEqual(batch.status()[3], 1)
+        np.testing.assert_array_equal(batch.views()[0][3], batch.views()[0][0])
+        self.assertEqual(batch.export_state(0), root)
+        if GPU:
+            with self.assertRaises(ValueError):
+                engine_fast.Batch(games=2, backend="gpu").clone_slots(0, [1])
+
     def test_max_moves(self):
         self.assertIsNone(engine_fast.Batch(games=1).max_moves)
         for bad in (0, 32, 100, 3000, 32768):
