@@ -115,7 +115,7 @@ fn the_host_outputs_equal_the_cpu_batchs_for_every_seat() {
     games.push((16, vec![special[0], special[3]], 46));
     let mut compared = 0;
     // entries above zero, so a plane the port left at zero or -1 would show
-    let mut positive = [0usize; 8];
+    let mut positive = [0usize; Plane::ALL.len()];
     let (mut paying, mut scored, mut embassies) = (0, 0, 0);
     for (size, tribes, seed) in games {
         play(&t, size, tribes, seed, 500, |g| {
@@ -128,26 +128,20 @@ fn the_host_outputs_equal_the_cpu_batchs_for_every_seat() {
                     positive[p as usize] += plane.iter().filter(|&&v| v > 0).count();
                 }
                 paying += usize::from(queries::income(g, &t, viewer).unwrap() > 0);
-                scored += city_score_plane(g, &t, viewer)
-                    .iter()
-                    .filter(|&&s| s > 0)
-                    .count();
+                scored += city_score_plane(g, &t, viewer).iter().filter(|&&s| s > 0).count();
                 let mut v = View::default();
                 view::write(g, &t, viewer, &mut v).unwrap();
                 let mut row = vec![0; PROGRESSION_LEN];
                 progression_row(g, &v, &mut row).unwrap();
-                embassies += row[PROGRESSION_LEN - 8..]
-                    .iter()
-                    .filter(|&&e| e > 0)
-                    .count();
+                embassies += row[PROGRESSION_LEN - 8..].iter().filter(|&&e| e > 0).count();
                 compared += 1;
             }
         });
     }
     println!("{compared} views compared; above zero by plane {positive:?}; {paying} paying, {scored} city scores, {embassies} embassies");
     for p in Plane::ALL {
-        // no unit is boosted in random play: `a_boosted_unit_shows_its_panel` boosts some
-        if p != Plane::AttackModifier {
+        // no unit is boosted or invisible in random play: directed tests cover both
+        if p != Plane::AttackModifier && p != Plane::HiddenEnemyNearby {
             assert!(positive[p as usize] > 0, "{p:?} never above zero");
         }
     }
@@ -184,10 +178,7 @@ fn a_boosted_unit_shows_its_panel() {
             faster += now.iter().zip(&before).filter(|(a, b)| a > b).count();
         }
     }
-    assert!(
-        boosted > 0 && faster > 0,
-        "{boosted} boosted, {faster} faster"
-    );
+    assert!(boosted > 0 && faster > 0, "{boosted} boosted, {faster} faster");
 }
 
 /// A unit of a player the viewer is not at peace with, made invisible: on a city the viewer
@@ -236,6 +227,67 @@ fn a_unit_the_viewer_cannot_see_counts_as_absent() {
     }
     println!("{states} states with hidden units");
     assert!(states > 50, "{states} states");
+}
+
+/// Directed check for `hidden_enemy_nearby` on both CPU and host GPU build: adjacent invisible
+/// hostile units set 1 on own units, while own invisible units and peace allies stay 0 and
+/// foreign/empty tiles stay -1, matching CPU and host GPU bit for bit.
+#[test]
+fn hidden_enemy_nearby_matches_cpu_on_host_build() {
+    let t = Tables::compile(CATALOG).unwrap();
+    let flat = tables::DeviceTables::new(&t).unwrap();
+    let mut detected = 0;
+    for seed in [51, 52, 53] {
+        play(&t, 11, vec![7, 7, 7], seed, 500, |g| {
+            if g.current_turn < 4 {
+                return;
+            }
+            for viewer in seats(g) {
+                let mut h = g.clone();
+                let mut invisible = engine_fast::inline::Inline::<i64, 9>::new();
+                invisible.push(3);
+                let inv_list = h.push_effects(invisible);
+                let mut made = false;
+                for n in 0..h.units.len() {
+                    h.unit_mut(n).effects = inv_list;
+                    if h.units[n].owner != viewer {
+                        made = true;
+                    }
+                }
+                if !made {
+                    continue;
+                }
+                compare(&h, &t, &flat, viewer)
+                    .unwrap_or_else(|e| panic!("seed {seed}, viewer {viewer}: {e}"));
+                let plane = Plane::HiddenEnemyNearby.of(&h, &t, viewer).unwrap();
+                detected += plane.iter().filter(|&&v| v == 1).count();
+                // Make viewer at peace with every other seat: warnings must all clear to 0
+                let v_idx = h.players.iter().position(|p| p.action.id == viewer).unwrap();
+                let others: Vec<i32> = seats(&h).into_iter().filter(|&s| s != viewer).collect();
+                for o in others {
+                    if let Some((_, r)) = h.players[v_idx].relations.iter_mut().find(|(p, _)| *p == o) {
+                        r.state = engine_fast::state::PEACE;
+                    } else {
+                        h.players[v_idx].relations.push((
+                            o,
+                            engine_fast::state::Relation {
+                                state: engine_fast::state::PEACE,
+                                ..engine_fast::state::Relation::DEFAULT
+                            },
+                        ));
+                    }
+                }
+                compare(&h, &t, &flat, viewer)
+                    .unwrap_or_else(|e| panic!("seed {seed}, viewer {viewer} peace: {e}"));
+                let peace_plane = Plane::HiddenEnemyNearby.of(&h, &t, viewer).unwrap();
+                assert!(
+                    !peace_plane.contains(&1),
+                    "seed {seed}, viewer {viewer}: peace allies and own invisible units must not warn"
+                );
+            }
+        });
+    }
+    assert!(detected > 0, "expected adjacent invisible enemy detections");
 }
 
 /// `g` with units of another seat the viewer is not at peace with made invisible: every such

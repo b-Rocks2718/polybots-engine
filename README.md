@@ -57,8 +57,8 @@ macOS, Intel:
 
 From a clone of the repository, in its top folder:
 
-    pip install wheels/macos/engine_fast-0.2.0-cp311-abi3-macosx_11_0_arm64.whl   # macOS, Apple silicon
-    pip install wheels/cuda/engine_fast-0.2.0-cp311-abi3-linux_x86_64.whl         # Linux x86_64, CPU and GPU
+    pip install wheels/cuda/engine_fast-0.3.0-cp311-abi3-linux_x86_64.whl         # Linux x86_64, CPU and GPU (0.3.0)
+    pip install ./python                                                         # build 0.3.0 from source (needs Rust)
 
 - The release's wheels (with their SHA-256 in its `SHA256SUMS`) are built and tested by
   `.github/workflows/wheels.yml` on GitHub's machines. Each was installed on a clean machine and
@@ -201,6 +201,10 @@ package. `ARCHITECTURE.md` lists what each one shows.
 
 ## Changes
 
+- **0.3.0:** new optional output `hidden_enemy_nearby`, on both CPU and GPU backends
+  ([python/README.md](python/README.md#optional-outputs)): `1` on each of the player to move's own
+  units adjacent to an invisible hostile unit (the game's eye/detect indicator for Cloaks and
+  Dinghies), `0` on other own units, `-1` elsewhere.
 - **0.2.0:** new optional outputs, on the CPU and GPU backends alike: `movement`,
   `attack_modifier`, `city_work`, `city_units`, `city_siege`, `city_score`, `border_edges` and
   `progression` (units lost, start tile, revealed resources, monuments, tasks, lighthouses,

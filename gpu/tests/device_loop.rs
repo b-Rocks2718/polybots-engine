@@ -206,22 +206,14 @@ fn compare(cpu: &Batch, x: &Exports, first: usize, at: &str) {
                 continue;
             }
             let mut got = vec![0i16; cells];
-            peek(
-                x.plane_outputs[p as usize] + slot * cells as u64 * 2,
-                &mut got,
-            )
-            .unwrap();
+            peek(x.plane_outputs[p as usize] + slot * cells as u64 * 2, &mut got).unwrap();
             let want = cpu.plane(k, p).unwrap().unwrap_or_else(|| vec![-1; cells]);
             assert_eq!(got, want, "{at}, slot {k}: {p:?}");
         }
         if x.income != 0 {
             let mut got = [0i32];
             peek(x.income + slot * 4, &mut got).unwrap();
-            assert_eq!(
-                got[0],
-                cpu.income(k).unwrap().unwrap_or(-1),
-                "{at}, slot {k}: income"
-            );
+            assert_eq!(got[0], cpu.income(k).unwrap().unwrap_or(-1), "{at}, slot {k}: income");
         }
         if x.city_score != 0 {
             let mut got = vec![0i32; cells];
@@ -232,10 +224,7 @@ fn compare(cpu: &Batch, x: &Exports, first: usize, at: &str) {
         if x.progression != 0 {
             let mut got = vec![0i32; PROGRESSION_LEN];
             peek(x.progression + slot * PROGRESSION_LEN as u64 * 4, &mut got).unwrap();
-            let want = cpu
-                .progression(k)
-                .unwrap()
-                .unwrap_or_else(|| vec![-1; PROGRESSION_LEN]);
+            let want = cpu.progression(k).unwrap().unwrap_or_else(|| vec![-1; PROGRESSION_LEN]);
             assert_eq!(got, want, "{at}, slot {k}: progression");
         }
     }
@@ -454,23 +443,8 @@ fn optional_arrays(x: &Exports, slots: usize) -> Vec<(String, Vec<u8>)> {
     take("other_players", x.other_players, g * 128);
     take("other_tech", x.other_tech, g * x.techs as usize * 2);
     if x.other_tiles != 0 {
-        let v = read_view(
-            x,
-            [
-                x.other_tiles,
-                x.other_scalars,
-                x.other_players,
-                x.other_tech,
-            ],
-            0,
-            g,
-        );
-        let planes: Vec<u8> = v
-            .tiles
-            .iter()
-            .flatten()
-            .flat_map(|t| t.to_le_bytes())
-            .collect();
+        let v = read_view(x, [x.other_tiles, x.other_scalars, x.other_players, x.other_tech], 0, g);
+        let planes: Vec<u8> = v.tiles.iter().flatten().flat_map(|t| t.to_le_bytes()).collect();
         out.push(("other_tiles".to_owned(), planes));
     }
     out
@@ -513,10 +487,7 @@ fn the_other_view_changes_no_other_array() {
             let every = optional_arrays(&xw, slots);
             for (array, bytes) in optional_arrays(&xo, slots) {
                 let (_, w) = every.iter().find(|(n, _)| *n == array).unwrap();
-                assert!(
-                    *w == bytes,
-                    "without {name}, size {size}, call {call}: {array} differs"
-                );
+                assert!(*w == bytes, "without {name}, size {size}, call {call}: {array} differs");
             }
             let moves: Vec<i32> = (0..slots)
                 .map(|k| {

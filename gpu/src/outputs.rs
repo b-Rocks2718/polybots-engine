@@ -85,10 +85,7 @@ pub fn twin_queries(g: &Block, t: &DeviceTables, viewer: i32) -> Result<Queries,
 /// `viewer`'s progression row by the host build.
 pub fn twin_progression(g: &Block, t: &DeviceTables, viewer: i32) -> Result<Vec<i32>, String> {
     // SAFETY: a constant
-    assert_eq!(
-        unsafe { ef_twin_progression_len() } as usize,
-        PROGRESSION_LEN
-    );
+    assert_eq!(unsafe { ef_twin_progression_len() } as usize, PROGRESSION_LEN);
     let mut view = Views::new(1, g.tile_cap);
     let mut out = vec![0i32; PROGRESSION_LEN];
     let mut arg = 0;

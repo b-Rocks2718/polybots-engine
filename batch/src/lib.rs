@@ -9,6 +9,7 @@
 //! on which other games share the batch, and a game that the engine cannot continue stops
 //! alone, with its reason, while the rest play on.
 
+pub mod determinize;
 pub mod outputs;
 pub mod table;
 
@@ -329,6 +330,19 @@ impl Batch {
         self.copy_slots(&pairs)
     }
 
+    /// Upstream 0.3.0's `clone_slots`: as `clone_slot`, but a destination named twice or equal
+    /// to `src` is accepted (the copy is the same either way). Nothing changes when a slot is
+    /// out of range.
+    pub fn clone_slots(&mut self, src: usize, dsts: &[usize]) -> Result<(), String> {
+        if src >= self.slots.len() {
+            return Err("src slot out of range".into());
+        }
+        let mut dst: Vec<usize> = dsts.iter().copied().filter(|&d| d != src).collect();
+        dst.sort_unstable();
+        dst.dedup();
+        self.clone_slot(src, &dst)
+    }
+
     /// The whole of a slot as it stands (its game, status, legal list and view), to put back
     /// later with `restore`, into it or into any other slot of a batch made with the same
     /// rules. A search branches from a root slot, steps, and restores to rewind.
@@ -423,6 +437,35 @@ impl Batch {
         };
         let shadow = Game::from_view(view, &config, &extras, fill, &self.catalog, &self.tables)?;
         self.load_game(dst, shadow)
+    }
+
+    /// Build a sanitized belief-determinized copy of `src` into `dst` for viewer `seat`.
+    /// Overwrites every hidden tile, hidden unit, hidden resource, opponent tech/stars/score,
+    /// and RNG seed strictly from `spec`, leaving `src` untouched.
+    ///
+    /// Where `load_view_of` builds its shadow from the mover's view alone, this edits a copy of
+    /// the real game (`determinize::determinize_game`), so it keeps what the view leaves out
+    /// of the seat's own state, works for a `seat` that is not to move, and knows one opponent
+    /// (the first other seat): use `load_view_of` with more than two seats.
+    pub fn determinize_slot(
+        &mut self,
+        src: usize,
+        dst: usize,
+        seat: i32,
+        spec: &determinize::DeterminizeSpec<'_>,
+    ) -> Result<(), String> {
+        let src_game = self
+            .slots
+            .get(src)
+            .ok_or("src slot out of range")?
+            .game
+            .as_ref()
+            .ok_or("src slot has no game")?;
+        if dst >= self.slots.len() {
+            return Err("dst slot out of range".into());
+        }
+        let det = determinize::determinize_game(src_game, &self.tables, seat, spec)?;
+        self.load_game(dst, det)
     }
 
     /// The state of the game in `slot` as JSON (`Game::export`), which `load_state` takes back;

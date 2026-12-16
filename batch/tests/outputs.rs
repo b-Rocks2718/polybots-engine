@@ -65,22 +65,14 @@ fn progression_again(g: &Game, t: &Tables, viewer: i32) -> Vec<i32> {
     let mut v = engine_fast::view::View::default();
     engine_fast::view::write(g, t, viewer, &mut v).unwrap();
     let me = g.player(viewer).unwrap();
-    let mut out = vec![
-        me.casualties,
-        i32::from(v.start_tile),
-        v.revealed_resources as i32,
-    ];
+    let mut out = vec![me.casualties, i32::from(v.start_tile), v.revealed_resources as i32];
     let pad = |out: &mut Vec<i32>, rows: usize, width: usize, used: usize| {
         out.extend(std::iter::repeat_n(-1, (rows - used) * width))
     };
     out.extend(me.built_unique_improvements.iter().copied());
     pad(&mut out, 8, 1, me.built_unique_improvements.len());
     for task in &v.tasks {
-        out.extend([
-            i32::from(task.kind),
-            i32::from(task.completed),
-            task.counter,
-        ]);
+        out.extend([i32::from(task.kind), i32::from(task.completed), task.counter]);
     }
     pad(&mut out, 10, 3, v.tasks.len());
     for l in &v.lighthouses {
@@ -143,12 +135,13 @@ fn the_outputs_equal_the_queries() {
             let mut stats = UnitStats::default();
             queries::unit_stats(g, &t, mover, &mut stats).unwrap();
             // in Plane::ALL's order
-            let (mut work, mut units, mut siege, mut borders) = Default::default();
+            let (mut work, mut units, mut siege, mut borders, mut nearby) = Default::default();
             queries::city_work(g, &t, mover, &mut work).unwrap();
             queries::city_units(g, mover, &mut units);
             queries::city_siege(g, mover, &mut siege);
             queries::border_edges(g, mover, &mut borders);
-            let want: [Vec<i16>; 8] = [
+            queries::hidden_enemy_nearby(g, mover, &mut nearby);
+            let want: [Vec<i16>; 9] = [
                 stats.defence,
                 stats.max_health,
                 stats.movement,
@@ -157,6 +150,7 @@ fn the_outputs_equal_the_queries() {
                 units,
                 siege,
                 borders,
+                nearby,
             ];
             for (p, want) in Plane::ALL.into_iter().zip(&want) {
                 let got = batch.plane(i, p).unwrap().unwrap();
@@ -170,10 +164,7 @@ fn the_outputs_equal_the_queries() {
             let row = batch.progression(i).unwrap().unwrap();
             assert_eq!(row.len(), PROGRESSION_LEN);
             assert_eq!(row, progression_again(g, &t, mover), "{at}: progression");
-            let embassies = row[PROGRESSION_LEN - 8..]
-                .iter()
-                .filter(|&&v| v > 0)
-                .count();
+            let embassies = row[PROGRESSION_LEN - 8..].iter().filter(|&&v| v > 0).count();
             *seen.entry("embassy").or_default() += embassies;
             let plane = &want[1];
             for (k, &v) in plane.iter().enumerate() {
@@ -204,4 +195,119 @@ fn the_outputs_equal_the_queries() {
     for name in ["city_work", "city_units", "border_edges", "movement"] {
         assert!(seen[name] > 0, "no {name} above zero");
     }
+}
+
+#[test]
+fn hidden_enemy_nearby_detects_adjacent_invisible_hostiles_only() {
+    let t = Tables::compile(CATALOG).unwrap();
+    let cfg = Config {
+        rules: 124,
+        seed: 77,
+        size: 11,
+        map: 2,
+        mode: 4,
+        tribes: vec![7, 7, 7],
+        action_limit: DECISIONS,
+    };
+    let mut g = engine_fast::reset::reset(&cfg, CATALOG, &t).unwrap();
+    let viewer = g.players[0].action.id;
+    let enemy = g.players[1].action.id;
+    let ally = g.players[2].action.id;
+    let own_tile = g
+        .tiles
+        .iter()
+        .position(|x| x.unit.is_some_and(|n| g.units[n as usize].owner == viewer))
+        .unwrap();
+    let own_xy = g.tiles[own_tile].coordinates;
+    // Find an empty adjacent tile for the invisible unit, and another own unit far away.
+    let adj_tile = (0..g.tiles.len())
+        .find(|&i| {
+            let c = g.tiles[i].coordinates;
+            g.tiles[i].unit.is_none()
+                && (c.x - own_xy.x).abs().max((c.y - own_xy.y).abs()) == 1
+        })
+        .unwrap();
+    let far_tile = (0..g.tiles.len())
+        .find(|&i| {
+            let c = g.tiles[i].coordinates;
+            g.tiles[i].unit.is_none()
+                && (c.x - own_xy.x).abs().max((c.y - own_xy.y).abs()) >= 3
+        })
+        .unwrap();
+    let adj_xy = g.tiles[adj_tile].coordinates;
+    let far_xy = g.tiles[far_tile].coordinates;
+    let base_unit = g.units[g.tiles[own_tile].unit.unwrap() as usize];
+    // Place a second own unit far from adj_tile (explored so it has a panel).
+    let mut far_own = base_unit;
+    far_own.id = 9001;
+    far_own.coordinates = far_xy;
+    let far_idx = g.push_unit(far_own);
+    g.set_unit_at(far_tile, Some(far_idx));
+    if !g.tiles[far_tile].explorers.contains(&viewer) {
+        g.tiles_mut()[far_tile].explorers.push(viewer);
+    }
+
+    // Place an enemy unit adjacent to own_tile: first visible (0), then invisible (1).
+    let mut invisible = engine_fast::inline::Inline::<i64, 9>::new();
+    invisible.push(3);
+    let inv_effects = g.push_effects(invisible);
+    let mut foe = base_unit;
+    foe.id = 9002;
+    foe.owner = enemy;
+    foe.coordinates = adj_xy;
+    foe.effects = 0;
+    let foe_idx = g.push_unit(foe);
+    g.set_unit_at(adj_tile, Some(foe_idx));
+
+    let plane = Plane::HiddenEnemyNearby.of(&g, &t, viewer).unwrap();
+    assert_eq!(plane[own_tile], 0, "visible enemy must not warn");
+    assert_eq!(plane[far_tile], 0);
+    assert_eq!(plane[adj_tile], UNKNOWN, "foreign unit tile must be UNKNOWN");
+
+    g.unit_mut(foe_idx as usize).effects = inv_effects;
+    let plane = Plane::HiddenEnemyNearby.of(&g, &t, viewer).unwrap();
+    assert_eq!(plane[own_tile], 1, "adjacent invisible enemy must warn");
+    assert_eq!(plane[far_tile], 0, "non-adjacent own unit must stay 0");
+    assert_eq!(plane[adj_tile], UNKNOWN);
+
+    // At peace with ally: adjacent invisible ally must not warn.
+    g.unit_mut(foe_idx as usize).owner = ally;
+    let v_idx = g.players.iter().position(|p| p.action.id == viewer).unwrap();
+    g.players[v_idx].relations.push((
+        ally,
+        engine_fast::state::Relation {
+            state: engine_fast::state::PEACE,
+            ..engine_fast::state::Relation::DEFAULT
+        },
+    ));
+    let plane = Plane::HiddenEnemyNearby.of(&g, &t, viewer).unwrap();
+    assert_eq!(plane[own_tile], 0, "invisible ally at peace must not warn");
+
+    // Own invisible unit adjacent to own unit must not warn.
+    g.unit_mut(foe_idx as usize).owner = viewer;
+    let plane = Plane::HiddenEnemyNearby.of(&g, &t, viewer).unwrap();
+    assert_eq!(plane[own_tile], 0, "own invisible unit must not warn");
+    assert_eq!(plane[adj_tile], 0, "own invisible unit itself has panel 0");
+
+    // Invisible Nature (owner 255) unit adjacent to own unit warns (not viewer and not peace).
+    g.unit_mut(foe_idx as usize).owner = 255;
+    let plane = Plane::HiddenEnemyNearby.of(&g, &t, viewer).unwrap();
+    assert_eq!(plane[own_tile], 1, "adjacent invisible Nature unit must warn");
+
+    // Dead own unit (health == 0) and temporary explorer have no panel -> UNKNOWN.
+    let own_idx = g.tiles[own_tile].unit.unwrap() as usize;
+    let saved_hp = g.units[own_idx].health;
+    g.unit_mut(own_idx).health = 0;
+    assert_eq!(
+        Plane::HiddenEnemyNearby.of(&g, &t, viewer).unwrap()[own_tile],
+        UNKNOWN,
+        "dead own unit must be UNKNOWN"
+    );
+    g.unit_mut(own_idx).health = saved_hp;
+    g.unit_mut(own_idx).is_temporary_explorer = true;
+    assert_eq!(
+        Plane::HiddenEnemyNearby.of(&g, &t, viewer).unwrap()[own_tile],
+        UNKNOWN,
+        "temporary explorer must be UNKNOWN"
+    );
 }

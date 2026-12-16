@@ -12,6 +12,9 @@
 //! - `city_siege`, `city_work`, `income`, `city_units` and `tentacles` read the game as the
 //!   viewer is shown it (`as_shown`): units hidden from the viewer are absent, so they show
 //!   none of them;
+//! - `hidden_enemy_nearby`: 1 on each of the viewer's own units adjacent to an invisible hostile
+//!   unit (the game's eye/detect indicator for Cloaks and Dinghies), 0 on its other units; restores
+//!   the game's player-visible warning.
 //! - `can_act`: ice on an unexplored tile next to a unit, should a unit ever stand next to one
 //!   (the game reveals the tiles around each unit), and an invisible unit of a player at peace
 //!   on ice next to it, which makes the ice unbreakable;
@@ -23,7 +26,7 @@
 // a tile's index addresses the board and every output buffer alike
 #![allow(clippy::needless_range_loop)]
 
-use crate::state::{Game, Unit, Xy};
+use crate::state::{Game, Unit, Xy, PEACE};
 use crate::tables::Tables;
 pub use crate::view::UNKNOWN;
 use std::borrow::Cow;
@@ -33,6 +36,7 @@ const BRIDGE: i32 = 48;
 const FROZEN: i64 = 0;
 const POISONED: i64 = 1;
 const BOOSTED: i64 = 2;
+const INVISIBLE: i64 = 3;
 const NATURE: i32 = 255;
 /// the Tentacle tile effect
 const TENTACLE: i32 = 3;
@@ -276,6 +280,41 @@ pub fn city_siege(g: &Game, viewer: i32, out: &mut Vec<i16>) {
     city_siege_on(&as_shown(g, viewer), viewer, out, None)
 }
 
+/// `hidden_enemy_nearby`: 1 or 0 for each of the viewer's own units with an info panel,
+/// matching the game's warning that an invisible hostile unit stands on an adjacent tile.
+pub fn hidden_enemy_nearby(g: &Game, viewer: i32, out: &mut Vec<i16>) {
+    start(out, g);
+    for i in 0..g.tiles.len() {
+        let Some(u) = panel_unit(g, i, viewer).filter(|u| u.owner == viewer) else {
+            continue;
+        };
+        let c = u.coordinates;
+        let mut warn = false;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let at = Xy {
+                    x: c.x + dx,
+                    y: c.y + dy,
+                };
+                if at == c {
+                    continue;
+                }
+                if let Some(head) = g
+                    .tile(at)
+                    .and_then(|x| x.unit)
+                    .map(|h| &g.units[h as usize])
+                {
+                    warn |= head.owner != viewer
+                        && crate::menu::unit_effect_list(g, head.effects).contains(&INVISIBLE)
+                        && !(head.owner != 0
+                            && crate::menu::relation(g, viewer, head.owner) == PEACE);
+                }
+            }
+        }
+        out[i] = i16::from(warn);
+    }
+}
+
 /// The city on tile `i` as the viewer's board shows one.
 fn shown_city(g: &Game, i: usize, viewer: i32) -> Option<&crate::state::Improvement> {
     g.tiles[i]
@@ -286,7 +325,12 @@ fn shown_city(g: &Game, i: usize, viewer: i32) -> Option<&crate::state::Improvem
 
 /// `city_work`: the stars per turn each city the viewer sees gives the viewer, as the city
 /// displays them (0: none shown). A city another player's unit stands in gives nothing.
-fn city_work_on(g: &Game, t: &Tables, viewer: i32, out: &mut Vec<i16>) -> Result<(), String> {
+fn city_work_on(
+    g: &Game,
+    t: &Tables,
+    viewer: i32,
+    out: &mut Vec<i16>,
+) -> Result<(), String> {
     start(out, g);
     for i in 0..g.tiles.len() {
         let Some(m) = shown_city(g, i, viewer) else {
@@ -349,7 +393,12 @@ fn city_units_on(g: &Game, viewer: i32, out: &mut Vec<i16>) {
 /// `city_siege`: 1 on an explored, owned city another player's unit stands in (the game draws
 /// it under siege even when the viewer cannot see the unit), else 0; `tribe`, if asked for,
 /// gets the besieger's tribe (0: none, or a unit of no player).
-fn city_siege_on(g: &Game, viewer: i32, out: &mut Vec<i16>, mut tribe: Option<&mut Vec<i16>>) {
+fn city_siege_on(
+    g: &Game,
+    viewer: i32,
+    out: &mut Vec<i16>,
+    mut tribe: Option<&mut Vec<i16>>,
+) {
     start(out, g);
     if let Some(tribe) = tribe.as_deref_mut() {
         start(tribe, g);
@@ -610,7 +659,13 @@ pub fn tentacles(g: &Game, t: &Tables, viewer: i32, zone: &mut Vec<i16>, from: &
     tentacles_on(&as_shown(g, viewer), t, viewer, zone, from)
 }
 
-fn tentacles_on(g: &Game, t: &Tables, viewer: i32, zone: &mut Vec<i16>, from: &mut Vec<i16>) {
+fn tentacles_on(
+    g: &Game,
+    t: &Tables,
+    viewer: i32,
+    zone: &mut Vec<i16>,
+    from: &mut Vec<i16>,
+) {
     start(zone, g);
     start(from, g);
     for i in 0..g.tiles.len() {

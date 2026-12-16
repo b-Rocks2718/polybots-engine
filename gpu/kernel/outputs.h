@@ -10,7 +10,7 @@
 /* the outputs that are one int16 plane over the tiles, in outputs.rs Plane order */
 enum {
     EF_PLANE_DEFENCE, EF_PLANE_MAX_HEALTH, EF_PLANE_MOVEMENT, EF_PLANE_ATTACK_MODIFIER, EF_PLANE_CITY_WORK,
-    EF_PLANE_CITY_UNITS, EF_PLANE_CITY_SIEGE, EF_PLANE_BORDER_EDGES, EF_PLANES
+    EF_PLANE_CITY_UNITS, EF_PLANE_CITY_SIEGE, EF_PLANE_BORDER_EDGES, EF_PLANE_HIDDEN_ENEMY_NEARBY, EF_PLANES
 };
 /* outputs.rs PROGRESSION: units lost, start tile, revealed resources; monuments; tasks of three;
  * lighthouses of six; embassies of two per player row */
@@ -158,6 +158,29 @@ EF_FN void ef_border_edges(const EfGame *g, int32_t viewer, int16_t *out) {
     }
 }
 
+/* queries.rs hidden_enemy_nearby: 1 on each of the viewer's own panel units adjacent to an
+ * invisible foreign unit not at peace, 0 on its other panel units, -1 elsewhere */
+EF_FN void ef_hidden_enemy_nearby(const EfGame *g, int32_t viewer, int16_t *out) {
+    for (int i = 0; i < g->tile_count; i++) {
+        out[i] = -1;
+        const EfUnit *u = ef_visible_root(g, &ef_ctiles(g)[i], viewer);
+        if (!u || u->owner_n != viewer) continue;
+        int warn = 0;
+        for (int dx = -1; dx <= 1 && !warn; dx++) {
+            for (int dy = -1; dy <= 1 && !warn; dy++) {
+                if (dx == 0 && dy == 0) continue;
+                const EfTile *n = ef_tile_c(g, ef_xy(u->coordinates.x + dx, u->coordinates.y + dy));
+                if (!n || n->unit_n == EF_NONE) continue;
+                const EfUnit *head = &ef_cunits(g)[n->unit_n];
+                if (head->owner_n == viewer || !ef_unit_effect(g, head, EF_INVISIBLE_EFFECT)) continue;
+                if (head->owner_n != 0 && ef_relation(g, viewer, head->owner_n) == EF_PEACE) continue;
+                warn = 1;
+            }
+        }
+        out[i] = (int16_t)warn;
+    }
+}
+
 /* queries.rs city_score: the score of each city the viewer sees */
 EF_FN void ef_city_score(const EfGame *g, const EfTables *t, int32_t viewer, int32_t *out) {
     for (int i = 0; i < g->tile_count; i++)
@@ -171,6 +194,7 @@ EF_BIG EfResult ef_query_outputs(const EfGame *g, const EfTables *t, int32_t vie
     if (o->planes[EF_PLANE_CITY_UNITS]) ef_city_units(g, viewer, o->planes[EF_PLANE_CITY_UNITS]);
     if (o->planes[EF_PLANE_CITY_SIEGE]) ef_city_siege(g, viewer, o->planes[EF_PLANE_CITY_SIEGE]);
     if (o->planes[EF_PLANE_BORDER_EDGES]) ef_border_edges(g, viewer, o->planes[EF_PLANE_BORDER_EDGES]);
+    if (o->planes[EF_PLANE_HIDDEN_ENEMY_NEARBY]) ef_hidden_enemy_nearby(g, viewer, o->planes[EF_PLANE_HIDDEN_ENEMY_NEARBY]);
     if (o->income) EF_TRY(ef_shown_income(g, t, viewer, o->income));
     if (o->city_score) ef_city_score(g, t, viewer, o->city_score);
     return ef_ok();

@@ -16,9 +16,9 @@ use engine_fast::reset::{self, Config};
 use engine_fast::state::Game;
 use engine_fast::tables::Tables;
 use engine_fast::{menu, step};
-use engine_fast_frame::Action;
 use engine_fast_gpu::step::{coverage, coverage_reset, twin_advance, COMMANDS};
 use engine_fast_gpu::{dump, state as device, tables};
+use engine_fast_frame::Action;
 use std::collections::BTreeMap;
 
 const CATALOG: &str = include_str!("../../rules/rules-124.json");
