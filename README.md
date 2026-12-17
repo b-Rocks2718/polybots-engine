@@ -37,14 +37,14 @@ Further reading:
 
 ## Quick start
 
-This fork (version `0.3.0+m3`) adds search calls (`copy_slots`, `snapshot`, `load_view`,
+This fork (version `0.3.1+m3`) adds search calls (`copy_slots`, `snapshot`, `load_view`,
 `max_moves`, ...) that upstream's packages do not have: build it from source. From a clone of
 the repository, in its top folder (needs a Rust toolchain):
 
     pip install ./python                                  # CPU
     cd python && maturin build --release --features cuda  # CPU and GPU; needs CUDA 12's nvcc
 
-The second command writes `engine_fast-0.3.0+m3-cp311-abi3-*.whl` under `python/target/wheels/`.
+The second command writes `engine_fast-0.3.1+m3-cp311-abi3-*.whl` under `python/target/wheels/`.
 No built wheel is kept in this repository.
 
 Upstream's release has built packages of 0.2.0, without those calls (Python 3.11 or later):
@@ -202,6 +202,11 @@ package. `ARCHITECTURE.md` lists what each one shows.
 
 ## Changes
 
+- **0.3.1+m3:** the same engine as 0.3.0+m3, with upstream 0.3.1 merged. Upstream's only code
+  change there is in `wire::decode`, the live-game loader behind `Batch.load`, which this fork
+  does not carry; no rule, output or device code differs from 0.3.0+m3.
+- **0.3.1** (upstream): `Batch.load` (`wire::decode`) decodes all 80 queued action kinds the engine
+  executes, fixing a live-game refusal (`queued action of kind 30` / Explorer scout walk).
 - **0.3.0+m3:** this fork's build of 0.3.0, with the search calls (`clone_slot`, `copy_slots`,
   `snapshot`, `restore`, `load_state`, `load_view`) and `max_moves`. Upstream's bundled 0.3.0
   CUDA wheel, which lacks them, is not kept here.
