@@ -42,9 +42,9 @@ macOS, Intel:
 
     pip install https://github.com/polybots-dev/polybots-engine/releases/download/v0.2.0/engine_fast-0.2.0-cp311-abi3-macosx_11_0_x86_64.whl
 
-The repository's `wheels/` folder has the 0.3.0 Linux CUDA wheel; from the repository's top folder:
+The repository's `wheels/` folder has the 0.3.1 Linux CUDA wheel; from the repository's top folder:
 
-    pip install wheels/cuda/engine_fast-0.3.0-cp311-abi3-linux_x86_64.whl         # Linux x86_64, CPU and GPU (0.3.0)
+    pip install wheels/cuda/engine_fast-0.3.1-cp311-abi3-linux_x86_64.whl         # Linux x86_64, CPU and GPU (0.3.1)
 
 The release's Linux wheels need glibc 2.28 or later (Ubuntu 22.04: use its `python3.11`
 package, since its own Python is 3.10). The CUDA wheel is not a manylinux wheel (built with

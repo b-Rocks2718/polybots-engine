@@ -10,8 +10,7 @@
 //! the backend takes.
 //!
 //! What is refused, by name, and not guessed at:
-//! - a queued action of a kind not listed in `action` (the kinds found waiting behind a
-//!   player's pending choice are read);
+//! - a queued action of a kind the engine does not execute (listed in `action`);
 //! - a state saved in the middle of a command (queued actions and no pending choice);
 //! - a player whose colour is left to the rule data (stored as -1);
 //! - an account id that is not 32 hexadecimal digits, with or without dashes;
@@ -71,6 +70,25 @@ impl<'a> Reader<'a> {
     }
     fn xy(&mut self) -> Result<Value, String> {
         Ok(json!({"x": self.i32()?, "y": self.i32()?}))
+    }
+    fn trigger(&mut self) -> Result<Value, String> {
+        let player = self.u8()?;
+        let kind = self.u16()?;
+        let coordinates = self.xy()?;
+        let opponent = self.u8()?;
+        Ok(json!({"player": player, "opponent": opponent, "kind": kind,
+            "coordinates": coordinates}))
+    }
+    fn count_i32(&mut self, item_bytes: usize) -> Result<usize, String> {
+        let count = usize::try_from(self.i32()?).map_err(|_| "negative list length".to_string())?;
+        if count > (self.bytes.len() - self.at) / item_bytes {
+            return Err("list is longer than the state".into());
+        }
+        Ok(count)
+    }
+    fn xy_list(&mut self) -> Result<Vec<Value>, String> {
+        let count = self.count_i32(8)?;
+        (0..count).map(|_| self.xy()).collect()
     }
     /// A string: its length in 7-bit groups, low group first, then that many bytes.
     fn string(&mut self) -> Result<&'a [u8], String> {
@@ -438,25 +456,310 @@ fn command_payload(kind: u16) -> Option<usize> {
 fn action(r: &mut Reader) -> Result<Value, String> {
     let kind = r.u16()?;
     let player = r.u8()?;
+    let zero = || json!({"x": 0, "y": 0});
     Ok(match kind {
+        1 => {
+            let imp = r.u16()?;
+            let target = r.xy()?;
+            let pay = r.flag()?;
+            json!({"Economy": {"Build": {"player": player, "kind": imp, "target": target,
+                "pay": pay}}})
+        }
+        2 => {
+            let damage = r.i32()?;
+            let origin = r.xy()?;
+            let target = r.xy()?;
+            let animation = r.u16()?;
+            let should_move_to_target = r.flag()?;
+            let delay = r.u16()?;
+            json!({"Combat": {"Attack": {"player": player, "origin": origin, "target": target,
+                "damage": damage, "animation": animation,
+                "should_move_to_target": should_move_to_target, "delay": delay}}})
+        }
+        3 => json!({"TurnEffect": {"type": "Recover", "player": player, "coordinates": r.xy()?}}),
+        4 => json!({"TurnEffect": {"type": "HealOthers", "player": player,
+            "coordinates": r.xy()?}}),
+        5 => {
+            let unit_kind = r.u16()?;
+            let target = r.xy()?;
+            let cost = r.i32()?;
+            let direction_target = r.xy()?;
+            let train_action_aborted = r.flag()?;
+            json!({"Economy": {"Train": {"player": player, "kind": unit_kind, "target": target,
+                "cost": cost, "direction_target": direction_target,
+                "train_action_aborted": train_action_aborted}}})
+        }
+        6 => {
+            let unit = r.u32()?;
+            let path = r.xy_list()?;
+            let should_animate = r.flag()?;
+            let reason = r.u8()?;
+            json!({"MoveEffect": {"Move": {"player": player, "unit": unit, "path": path,
+                "should_animate": should_animate, "reason": reason}}})
+        }
+        8 => {
+            let technology = r.u16()?;
+            let cost = r.i32()?;
+            json!({"Research": {"player": player, "technology": technology, "cost": cost}})
+        }
+        9 => json!({"MoveEffect": {"DestroyImprovement": {"player": player,
+            "coordinates": r.xy()?}}}),
+        10 => {
+            let coordinates = r.xy()?;
+            let home_coordinates = r.xy()?;
+            let get_paid = r.flag()?;
+            json!({"DisbandUnit": {"player": player, "coordinates": coordinates,
+                "home_coordinates": home_coordinates, "get_paid": get_paid}})
+        }
+        11 => {
+            let target = r.xy()?;
+            let reward = r.u16()?;
+            json!({"Economy": {"CityReward": {"player": player, "target": target,
+                "reward": reward}}})
+        }
+        12 => {
+            let other = r.u8()?;
+            let coordinates = r.xy()?;
+            json!({"Meet": {"player": player, "other": other, "coordinates": coordinates,
+                "technology": 0}})
+        }
+        13 => json!({"Combat": {"Promote": {"player": player, "coordinates": r.xy()?}}}),
+        14 => {
+            let coordinates = r.xy()?;
+            let reward = r.u16()?;
+            json!({"Ruins": {"player": player, "coordinates": coordinates, "reward": reward}})
+        }
+        15 => json!({"TurnEffect": {"type": "EndTurn", "player": player}}),
+        16 => {
+            let unit = r.u16()?;
+            let coordinates = r.xy()?;
+            let cost = r.i32()?;
+            json!({"TurnEffect": {"type": "Upgrade", "player": player, "unit": unit,
+                "coordinates": coordinates, "cost": cost}})
+        }
+        17 => {
+            let coordinates = r.xy()?;
+            let radius = r.u16()?;
+            let freeze_units = r.flag()?;
+            let only_owned = r.flag()?;
+            json!({"Combat": {"FreezeArea": {"player": player, "coordinates": coordinates,
+                "radius": radius, "freeze_units": freeze_units, "only_owned": only_owned}}})
+        }
+        18 => json!({"TurnEffect": {"type": "BreakIce", "player": player,
+            "coordinates": zero()}}),
+        19 => json!({"Economy": {"BuildRoad": {"player": player, "target": r.xy()?}}}),
+        20 => {
+            let coordinates = r.xy()?;
+            let old_owner = r.u8()?;
+            json!({"Combat": {"CaptureCity": {"player": player, "coordinates": coordinates,
+                "old_owner": old_owner}}})
+        }
+        21 => json!({"City": {"LevelUp": {"player": player, "target": r.xy()?}}}),
+        22 => json!({"UpdateRoutes": {"player": player}}),
+        23 => json!({"Combat": {"Kill": {"player": player, "coordinates": r.xy()?}}}),
+        24 => {
+            let amount = r.i16()?;
+            let target = r.xy()?;
+            json!({"Economy": {"ModifyProduction": {"player": player, "amount": amount,
+                "target": target}}})
+        }
         25 => json!({"Explore": {"player": player, "coordinates": r.xy()?}}),
         26 => {
             let delay = r.i32()?;
-            json!({"City": {"IncreasePopulation": {"player": player, "source": r.xy()?,
-                "target": r.xy()?, "delay": delay}}})
+            let source = r.xy()?;
+            let target = r.xy()?;
+            json!({"City": {"IncreasePopulation": {"player": player, "source": source,
+                "target": target, "delay": delay}}})
         }
-        27 => json!({"Payload": {"IncreaseScore": {"player": player, "amount": r.i32()?,
-            "delay": r.i32()?, "source": r.xy()?}}}),
-        28 => json!({"Payload": {"IncreaseCurrency": {"player": player, "delay": r.i32()?,
-            "source": r.xy()?, "amount": r.i32()?}}}),
+        27 => {
+            let amount = r.i32()?;
+            let delay = r.i32()?;
+            let source = r.xy()?;
+            json!({"Payload": {"IncreaseScore": {"player": player, "amount": amount,
+                "delay": delay, "source": source}}})
+        }
+        28 => {
+            let delay = r.i32()?;
+            let source = r.xy()?;
+            let amount = r.i32()?;
+            json!({"Payload": {"IncreaseCurrency": {"player": player, "delay": delay,
+                "source": source, "amount": amount}}})
+        }
+        29 => json!({"TurnEffect": {"type": "StartTurn", "player": player}}),
+        30 => {
+            let unit = r.u32()?;
+            let remaining = r.u32()?;
+            let seed = r.u32()?;
+            let from = r.xy()?;
+            let path = r.xy_list()?;
+            json!({"Economy": {"Scout": {"player": player, "unit": unit, "remaining": remaining,
+                "seed": seed, "from": from, "path": path, "behaviour": 0}}})
+        }
+        31 => {
+            let count = r.count_i32(1)?;
+            let players = r.list(count, Reader::u8)?;
+            json!({"UpdateCityConnections": {"actor": player, "players": players}})
+        }
+        32 => {
+            let delay = r.i32()?;
+            let target = r.xy()?;
+            json!({"City": {"DecreasePopulation": {"player": player, "target": target,
+                "delay": delay}}})
+        }
+        34 => json!({"MoveEffect": {"Embark": {"player": player, "coordinates": r.xy()?}}}),
+        35 => json!({"MoveEffect": {"Disembark": {"player": player, "coordinates": r.xy()?}}}),
+        37 => json!({"GameOver": {"player": player, "winner": r.u8()?}}),
+        38 => {
+            let coordinates = r.xy()?;
+            let fixed_heal = r.u16()?;
+            json!({"TurnEffect": {"type": "Heal", "player": player, "coordinates": coordinates,
+                "fixed_heal": fixed_heal}})
+        }
+        39 => json!({"StartMatch": {"player": player}}),
         40 => json!({"Economy": {"ImprovementLevelUp": {"player": player, "target": r.xy()?}}}),
+        41 => {
+            let target = r.xy()?;
+            let amount = r.u16()?;
+            json!({"Economy": {"ImprovementLevelDown": {"player": player, "target": target,
+                "amount": amount}}})
+        }
+        42 => {
+            let origin = r.xy()?;
+            let target = r.xy()?;
+            json!({"Combat": {"Convert": {"player": player, "origin": origin, "target": target}}})
+        }
+        43 => {
+            let damage = r.i32()?;
+            let origin = r.xy()?;
+            let target = r.xy()?;
+            json!({"Combat": {"FreezeUnit": {"player": player, "origin": origin,
+                "target": target, "damage": damage}}})
+        }
         44 => json!({"EnableTask": {"player": player, "task": r.i32()?}}),
         45 => json!({"TaskCompleted": {"player": player, "task": r.u16()?}}),
+        46 => json!({"Combat": {"FreezeTile": {"player": player, "coordinates": r.xy()?}}}),
+        47 => {
+            let coordinates = r.xy()?;
+            let climate = r.i32()?;
+            json!({"TurnEffect": {"type": "ChangeClimate", "player": player,
+                "coordinates": coordinates, "climate": climate}})
+        }
         48 => json!({"MoveEffect": {"Reselect": {"player": player, "unit": r.u32()?}}}),
+        49 => json!({"WipePlayer": {"player": player, "target": r.u8()?}}),
+        50 => {
+            let res_kind = r.u16()?;
+            let target = r.xy()?;
+            let reason = r.u16()?;
+            json!({"Economy": {"CreateResource": {"player": player, "kind": res_kind,
+                "target": target, "reason": reason}}})
+        }
+        51 => json!({"Economy": {"DestroyResource": {"player": player, "target": r.xy()?}}}),
+        52 => {
+            let amount = r.i16()?;
+            let target = r.xy()?;
+            json!({"Economy": {"ModifyScore": {"player": player, "amount": amount,
+                "target": target}}})
+        }
+        53 => json!({"TurnEffect": {"type": "PassPlayer", "player": player}}),
+        54 => json!({"CityConnection": {"Connect": {"player": player, "coordinates": r.xy()?}}}),
+        55 => json!({"CityConnection": {"Disconnect": {"player": player,
+            "coordinates": r.xy()?}}}),
+        56 => json!({"CityConnection": {"Change": {"player": player, "coordinates": r.xy()?}}}),
+        57 => {
+            let coordinates = r.xy()?;
+            let radius = r.u16()?;
+            json!({"TurnEffect": {"type": "BreakIceArea", "player": player,
+                "coordinates": coordinates, "radius": radius}})
+        }
+        58 => json!({"Economy": {"ExpandCity": {"player": player, "target": zero()}}}),
+        59 => json!({"Combat": {"DecreaseScore": {"player": player, "amount": r.i32()?}}}),
+        60 => json!({"TurnEffect": {"type": "EndMatch", "player": player}}),
+        61 => json!({"WipePlayerEnd": {"player": player, "target": r.u8()?}}),
         62 => json!({"Payload": {"EndCommand": {"player": player, "command": r.u16()?}}}),
-        72 => json!({"TurnEffect": {"type": "ReceiveDiplomacyMessage", "player": player,
-            "sender": r.u8()?, "kind": r.i16()?}}),
+        63 => {
+            let origin = r.xy()?;
+            let target = r.xy()?;
+            json!({"Combat": {"Poison": {"player": player, "origin": origin, "target": target}}})
+        }
+        64 => {
+            let unit = r.u16()?;
+            let coordinates = r.xy()?;
+            json!({"Combat": {"Eat": {"player": player, "unit": unit,
+                "coordinates": coordinates}}})
+        }
+        68 => json!({"TurnEffect": {"type": "Boost", "player": player, "coordinates": r.xy()?}}),
+        69 => json!({"TurnEffect": {"type": "BoostOthers", "player": player,
+            "coordinates": r.xy()?}}),
+        70 => {
+            let coordinates = r.xy()?;
+            let home_coordinates = r.xy()?;
+            json!({"Combat": {"Explode": {"player": player, "coordinates": coordinates,
+                "home_coordinates": home_coordinates}}})
+        }
+        71 => json!({"TurnEffect": {"type": "Decompose", "player": player,
+            "coordinates": r.xy()?}}),
+        72 => {
+            let sender = r.u8()?;
+            let msg_kind = r.i16()?;
+            json!({"TurnEffect": {"type": "ReceiveDiplomacyMessage", "player": player,
+                "sender": sender, "kind": msg_kind}})
+        }
+        73 => {
+            let opponent = r.u8()?;
+            let accepted = r.flag()?;
+            json!({"Diplomacy": {"kind": "PeaceResponse", "player": player,
+                "opponent": opponent, "accepted": accepted}})
+        }
+        74 => json!({"Diplomacy": {"kind": "PeaceTreaty", "player": player,
+            "opponent": r.u8()?}}),
+        75 => json!({"Diplomacy": {"kind": "BreakPeace", "player": player,
+            "opponent": r.u8()?}}),
+        76 => json!({"Diplomacy": {"kind": "EstablishEmbassy", "player": player,
+            "opponent": r.u8()?}}),
+        79 => json!({"DestroyEmbassy": {"player": player, "opponent": r.u8()?}}),
+        80 => json!({"MoveEffect": {"Hide": {"player": player, "coordinates": r.xy()?}}}),
+        81 => {
+            let coordinates = r.xy()?;
+            let origin = r.xy()?;
+            let show_popup = r.flag()?;
+            json!({"MoveEffect": {"Reveal": {"player": player, "coordinates": coordinates,
+                "origin": origin, "show_popup": show_popup}}})
+        }
+        82 => json!({"Combat": {"Infiltrate": {"player": player, "target": r.xy()?,
+            "origin": zero()}}}),
+        83 => {
+            let coordinates = r.xy()?;
+            let reward = r.u16()?;
+            let unit_kind = r.u16()?;
+            json!({"Combat": {"InfiltrationReward": {"player": player, "coordinates": coordinates,
+                "reward": reward, "kind": unit_kind}}})
+        }
+        84 => {
+            let count = usize::from(r.u16()?);
+            if count > (r.bytes.len() - r.at) / 12 {
+                return Err("list is longer than the state".into());
+            }
+            let pending_triggers = r.list(count, Reader::trigger)?;
+            let resigned_player = r.u8()?;
+            let kicker_player = r.u8()?;
+            let was_kicked = r.flag()?;
+            json!({"TurnEffect": {"type": "Resign", "player": player,
+                "resigned_player": resigned_player, "kicker_player": kicker_player,
+                "was_kicked": was_kicked, "pending_triggers": pending_triggers}})
+        }
         85 => json!({"Payload": {"RunDeferred": {"player": player}}}),
+        86 => {
+            let unit = r.u32()?;
+            let add = r.flag()?;
+            json!({"Combat": {"Bubble": {"player": player, "unit": unit, "add": add}}})
+        }
+        87 => json!({"Combat": {"Flood": {"player": player, "coordinates": r.xy()?}}}),
+        88 => {
+            let effect = r.u16()?;
+            let coordinates = r.xy()?;
+            json!({"TurnEffect": {"type": "ClearTileEffect", "player": player,
+                "coordinates": coordinates, "effect": effect, "triggered_by_unit": false}})
+        }
         _ => return Err(format!("queued action of kind {kind}")),
     })
 }
@@ -491,13 +794,7 @@ pub fn decode(wire: &[u8]) -> Result<Decoded, String> {
         r.list(count.into(), player)?.into_iter().unzip();
 
     let count = r.u16()?;
-    let triggers = r.list(count.into(), |r| {
-        let player = r.u8()?;
-        let kind = r.u16()?;
-        let coordinates = r.xy()?;
-        Ok(json!({"player": player, "opponent": r.u8()?, "kind": kind,
-            "coordinates": coordinates}))
-    })?;
+    let triggers = r.list(count.into(), Reader::trigger)?;
     let count = r.u16()?;
     let commands = r.list(count.into(), |r| {
         let start = r.at;

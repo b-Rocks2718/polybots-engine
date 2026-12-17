@@ -58,8 +58,8 @@ macOS, Intel:
 
 From a clone of the repository, in its top folder:
 
-    pip install wheels/cuda/engine_fast-0.3.0-cp311-abi3-linux_x86_64.whl         # Linux x86_64, CPU and GPU (0.3.0)
-    pip install ./python                                                         # build 0.3.0 from source (needs Rust)
+    pip install wheels/cuda/engine_fast-0.3.1-cp311-abi3-linux_x86_64.whl         # Linux x86_64, CPU and GPU (0.3.1)
+    pip install ./python                                                         # build 0.3.1 from source (needs Rust)
 
 - The release's wheels (with their SHA-256 in its `SHA256SUMS`) are built and tested by
   `.github/workflows/wheels.yml` on GitHub's machines. Each was installed on a clean machine and
@@ -216,6 +216,9 @@ package. `ARCHITECTURE.md` lists what each one shows.
 
 ## Changes
 
+- **0.3.1:** `Batch.load` (`wire::decode`) now decodes all 80 queued action kinds the engine
+  executes, fixing a live-game refusal (`queued action of kind 30` / Explorer scout walk) when an
+  Explorer discovers a Lighthouse and levels up a city mid-walk.
 - **0.3.0:** new optional output `hidden_enemy_nearby`, on both CPU and GPU backends
   ([python/README.md](python/README.md#optional-outputs)): `1` on each of the player to move's own
   units adjacent to an invisible hostile unit (the game's eye/detect indicator for Cloaks and
