@@ -19,21 +19,57 @@
 
 ## Contents
 
-1. [Quick start](#quick-start)
-2. [Performance](#performance)
-3. [Rule data](#rule-data)
-4. [Where things are](#where-things-are)
-5. [Build and test](#build-and-test)
-6. [Scope](#scope)
-7. [What is checked](#what-is-checked)
-8. [Changes](#changes)
-9. [Disclaimer](#disclaimer) and [Licence](#licence)
+1. [Fork changes (vs. upstream)](#fork-changes-vs-upstream)
+2. [Quick start](#quick-start)
+3. [Performance](#performance)
+4. [Rule data](#rule-data)
+5. [Where things are](#where-things-are)
+6. [Build and test](#build-and-test)
+7. [Scope](#scope)
+8. [What is checked](#what-is-checked)
+9. [Changes](#changes)
+10. [Disclaimer](#disclaimer) and [Licence](#licence)
 
 Further reading:
 - [`python/README.md`](python/README.md): the Python interface, call by call.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): how the engine is built, how it is checked, and how to
   extend it. Start there if you are changing the code, or if you are an AI assistant handed
   this repository.
+
+## Fork changes (vs. upstream)
+
+This fork (`0.3.1+m3`, based on upstream `polybots-dev/polybots-engine` `0.3.1`) adds
+in-memory search primitives, fog-of-war shadow-game construction, and configurable GPU
+legal-move capacity so tree search and multi-world lookahead run directly inside `Batch` on
+CPU and CUDA:
+
+- **CPU & GPU search primitives (`copy_slots`, `clone_slot`, `snapshot`, `restore`, `load_state`):**
+  - Branch and roll back game slots directly in memory (keeping copies and snapshots entirely in
+    device memory on the CUDA backend without host round-trips).
+  - `load_state` loads serialized `Game` states into batch slots; `GpuBatch::slot_bytes` reports
+    exact per-slot VRAM usage (also printed by `loop_bench`).
+- **Fog-of-war shadow games from a single seat's public view (`Game::from_view`, `load_view`, `load_view_of`):**
+  - Adds `src/from_view.rs` to construct a valid, strictly fog-safe shadow `Game` using only what
+    one player is allowed to see (with optional `fill` assumptions for hidden opponent resources
+    and fog), exposed across Rust (`Batch` / `GpuBatch`) and Python (`Batch.load_view`).
+  - Integrated and tested alongside upstream `0.3.0`'s `hidden_enemy_nearby` optional output and
+    `determinize`.
+- **Runtime legal-move list capacity (`max_moves`):**
+  - Replaces the fixed GPU legal-move capacity with a per-batch `max_moves` setting (power of
+    two from 64 to 16,384, default 2,048, readable via `batch.max_moves`, plus
+    `LOOP_BENCH_MAX_ROWS` for `loop_bench`), avoiding legal-list overflows on large boards
+    (`18 x 18` to `30 x 30`) while keeping memory tight for smaller boards.
+- **Removed live-game wire loader & prebuilt wheels:**
+  - Drops `src/wire.rs` (`Batch.load`), `src/game_rules.rs`, `tools/extract_rules.py`, and
+    `tests/data/state.hex`, keeping this fork focused purely on self-contained simulator rollouts
+    and search from `rules/rules-124.json` and public views.
+  - Removes upstream's bundled prebuilt CUDA wheel (which does not include the search calls);
+    build this fork from source below.
+- **Expanded tests & docs:**
+  - Adds CPU, GPU, and Python test suites for all fork additions (`tests/from_view.rs`,
+    `batch/tests/search.rs`, `batch/tests/determinize.rs`, `gpu/tests/search_gpu.rs`,
+    `gpu/tests/large_boards.rs`, `python/tests/test_search.py`), with updated call-by-call docs
+    in [`python/README.md`](python/README.md) and [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## Quick start
 
