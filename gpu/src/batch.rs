@@ -14,7 +14,9 @@
 
 use crate::device::{DeviceBatch, Outputs};
 use crate::menu::Row;
-use crate::restarts::{Bank, Page, Rules};
+use crate::restarts::{
+    apply_place_outcome, sync_index, validate_reset_slots, Bank, Page, Rules, Slot,
+};
 use crate::state::{self as device};
 use crate::step;
 use crate::tables::DeviceTables;
@@ -22,7 +24,7 @@ use engine_fast::reset::{self, Config};
 use engine_fast::state::Game;
 use engine_fast::tables::Tables;
 use engine_fast::view::View;
-use engine_fast_batch::outputs::{Plane, PROGRESSION_LEN};
+use engine_fast_batch::outputs::{Plane, PROGRESSION_LEN, SCOREBOARD_LEN};
 use engine_fast_batch::{Applied, Status, SKIP};
 use std::sync::Arc;
 
@@ -30,21 +32,6 @@ const THREADS: usize = 32;
 /// Games a `reset` starts before it uploads them, so its host memory does not grow with the
 /// batch.
 const RESET_ROUND: usize = 4096;
-
-#[derive(Default)]
-struct Slot {
-    status: Status,
-    reason: String,
-    winner: i32,
-    moves: Vec<Row>,
-    /// the configuration the slot's game started from, while the device holds the game
-    config: Option<Config>,
-    /// the board's tile count
-    tiles: usize,
-    /// the game as it started, for `game`'s parts the block does not hold; started again from
-    /// `config` on the first `game` call
-    start: Option<Game>,
-}
 
 pub struct GpuBatch {
     rules: Arc<Rules>,
@@ -56,7 +43,8 @@ pub struct GpuBatch {
     workers: usize,
     /// the views of the last run, read from the device when first asked for
     views: HostViews,
-    /// device steps ran since the slots above were last read from the device (`sync`)
+    /// device calls (`step_device`, `reset_device`, `restart_finished`) ran since the slots above
+    /// were last read from the device (`sync`)
     stale: bool,
     /// a `step_launch` has not been waited for (`step_wait`): every other device call waits
     in_flight: bool,
@@ -98,8 +86,8 @@ impl GpuBatch {
     }
 
     /// As `new`, computing the optional `outputs` too (`exports().previews`, `.plane_outputs`,
-    /// `.income`, `.city_score`, `.progression`, `.other_tiles` and the rest of the other
-    /// seat's view).
+    /// `.income`, `.city_score`, `.progression`, `.scoreboard`, `.other_tiles` and the rest of
+    /// the other seat's view).
     pub fn with_outputs(
         catalog_json: &str,
         games: usize,
@@ -163,9 +151,10 @@ impl GpuBatch {
         self.take_in(index)
     }
 
-    /// Read every slot's outcome from the device into the slots above after device steps
-    /// (`step_device`): the host calls (status, moves, views, reset) see the device's state.
-    /// This copies every slot's status and rows to the host; the device loop does not need it.
+    /// Read every slot's outcome from the device into the slots above after device calls
+    /// (`step_device`, `reset_device`, `restart_finished`): the host calls (status, moves, views,
+    /// reset) see the device's state. This copies every slot's status and rows to the host; the
+    /// device loop does not need it.
     pub fn sync(&mut self) -> Result<(), String> {
         self.usable()?;
         if !self.stale {
@@ -173,11 +162,7 @@ impl GpuBatch {
         }
         self.stale = false;
         self.views = HostViews::default();
-        let all: Vec<i32> = self
-            .slots
-            .iter()
-            .map(|s| if s.config.is_some() { 0 } else { SKIP })
-            .collect();
+        let all = sync_index(&self.slots);
         self.take_in(&all)
     }
 
@@ -219,17 +204,109 @@ impl GpuBatch {
     }
 
     /// Start a new game in each named slot (each named once), as `Batch::reset`.
+    /// Synchronizes host state (`status`, `moves`, `winner`, `reason`) for all slots; for
+    /// device-mode loops that read `exports()` instead of host arrays, use `reset_device`.
     pub fn reset(&mut self, games: &[(usize, Config)]) -> Result<(), String> {
+        self.usable()?;
+        validate_reset_slots(self.slots.len(), games)?;
         self.sync()?;
-        let mut named = vec![false; self.slots.len()];
-        for (slot, _) in games {
-            let seen = named.get_mut(*slot).ok_or("slot out of range")?;
-            if std::mem::replace(seen, true) {
-                return Err(format!("slot {slot} named twice"));
+        if games.is_empty() {
+            return Ok(());
+        }
+        let placed = self.reset_checked(games, true);
+        self.broke_on(placed)
+    }
+
+    /// Start a new game in each named slot (each named once) on the device alone, without copying
+    /// any slot's status or legal moves back to the host. The device arrays (`exports`) hold the
+    /// new games' statuses, legal lists and views immediately; other slots are untouched; the host
+    /// calls (`status`, `moves`, `views`, ...) see them after `sync`.
+    pub fn reset_device(&mut self, games: &[(usize, Config)]) -> Result<(), String> {
+        self.usable()?;
+        validate_reset_slots(self.slots.len(), games)?;
+        if games.is_empty() {
+            return Ok(());
+        }
+        let placed = self.reset_checked(games, false);
+        self.broke_on(placed)
+    }
+
+    /// Copy `srcs[k]` into `dsts[k]` for every `k` directly in GPU memory in one kernel launch
+    /// (pairwise distinct `dsts`, disjoint from `srcs`, no host round-trip for game state). When
+    /// `rng_salts` is `Some`, each non-zero `rng_salts[k]` is SplitMix64-mixed into destination
+    /// `k`'s `gameplay_seed` and `random_hash` (`has_random_hash = 1`).
+    pub fn clone_pairs(
+        &mut self,
+        srcs: &[usize],
+        dsts: &[usize],
+        rng_salts: Option<&[u64]>,
+    ) -> Result<(), String> {
+        self.usable()?;
+        let (s_i32, d_i32) =
+            crate::device::validate_clone_pairs(self.slots.len(), srcs, dsts, rng_salts)?;
+        if s_i32.is_empty() {
+            return Ok(());
+        }
+        let cloned = self.device.clone_pairs_checked(&s_i32, &d_i32, rng_salts);
+        self.broke_on(cloned)?;
+        // Pairwise-distinct `dsts` are disjoint from `srcs`, so reading `self.slots[src]` while
+        // updating `self.slots[dst]` has no aliasing across pairs.
+        self.mirror_cloned_pairs(srcs, dsts);
+        Ok(())
+    }
+
+    /// Copy slot `src` into each slot in `dsts` directly in GPU memory (no host round-trip for
+    /// game state), matching `engine_fast_batch::Batch::clone_slots`.
+    pub fn clone_slots(&mut self, src: usize, dsts: &[usize]) -> Result<(), String> {
+        self.usable()?;
+        let targets = crate::device::dedup_clone_dsts(self.slots.len(), src, dsts)?;
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let s_i32 = vec![src as i32; targets.len()];
+        let d_i32: Vec<i32> = targets.iter().map(|&d| d as i32).collect();
+        let cloned = self.device.clone_pairs_checked(&s_i32, &d_i32, None);
+        self.broke_on(cloned)?;
+        let srcs = vec![src; targets.len()];
+        self.mirror_cloned_pairs(&srcs, &targets);
+        Ok(())
+    }
+
+    fn mirror_cloned_pairs(&mut self, srcs: &[usize], dsts: &[usize]) {
+        for (&src, &dst) in srcs.iter().zip(dsts.iter()) {
+            let status = self.slots[src].status;
+            let winner = self.slots[src].winner;
+            let config = self.slots[src].config.clone();
+            let tiles = self.slots[src].tiles;
+            // When `stale` and `config.is_some()`, `sync()` will re-read status/reason/winner/moves
+            // from the device before any host call can observe them; avoid cloning stale host
+            // vectors in hot device-loop cloning.
+            let copy_host_state = !self.stale || config.is_none();
+            let reason = if copy_host_state {
+                self.slots[src].reason.clone()
+            } else {
+                String::new()
+            };
+            let moves = if copy_host_state {
+                self.slots[src].moves.clone()
+            } else {
+                Vec::new()
+            };
+            let d = &mut self.slots[dst];
+            d.status = status;
+            d.winner = winner;
+            d.config = config;
+            d.tiles = tiles;
+            d.start = None;
+            if copy_host_state {
+                d.reason = reason;
+                d.moves = moves;
+            } else {
+                d.reason.clear();
+                d.moves.clear();
             }
         }
-        let placed = self.reset_checked(games);
-        self.broke_on(placed)
+        self.views = HostViews::default();
     }
 
     /// A failed call's error, kept so that every later call fails too.
@@ -250,8 +327,14 @@ impl GpuBatch {
         }
     }
 
-    /// `reset` of distinct slots in range.
-    fn reset_checked(&mut self, games: &[(usize, Config)]) -> Result<(), String> {
+    /// `reset` of distinct slots in range. When `read_host` is false, marks the host mirror stale
+    /// and skips the full-batch D2H `take_in` (`read_slots` + `read_rows`).
+    fn reset_checked(&mut self, games: &[(usize, Config)], read_host: bool) -> Result<(), String> {
+        if !read_host {
+            // from here the host's copy of the slots is not the device's
+            self.views = HostViews::default();
+            self.stale = true;
+        }
         let mut games: Vec<&(usize, Config)> = games.iter().collect();
         games.sort_by_key(|(slot, _)| *slot);
         let mut index = vec![SKIP; self.slots.len()];
@@ -266,7 +349,11 @@ impl GpuBatch {
                 at += n;
             }
         }
-        self.run(&index)
+        if read_host {
+            self.run(&index)
+        } else {
+            self.device.run_slots(&index, THREADS)
+        }
     }
 
     /// Start games in the background, after any queued before, for `restart_finished`. Every
@@ -367,30 +454,21 @@ impl GpuBatch {
     fn place(&mut self, page: &Page, slots: &[usize], index: &mut [i32]) -> Result<(), String> {
         let first = page.taken;
         let mut run = first;
+        let caps_tiles = self.rules.caps.0 as usize;
         for (i, &k) in slots.iter().enumerate() {
             let game = first + i;
             let s = &page.started[game];
-            let slot = &mut self.slots[k];
-            slot.moves.clear();
-            slot.winner = 0;
-            slot.reason.clear();
-            slot.start = None;
-            match &s.outcome {
-                Ok(tiles) => {
-                    self.mixed_boards |= *tiles != self.rules.caps.0 as usize;
-                    slot.config = Some(s.config.clone());
-                    slot.tiles = *tiles;
-                    index[k] = -2;
-                }
-                Err((status, reason)) => {
-                    // the device stops the slot too: it exports nothing of the game it held
-                    index[k] = if *status == Status::Failed { -4 } else { -3 };
-                    slot.status = *status;
-                    slot.reason = reason.clone();
-                    slot.config = None;
-                    self.upload_run(page, slots, first, run, game)?;
-                    run = game + 1;
-                }
+            let code = apply_place_outcome(
+                &mut self.slots[k],
+                &s.config,
+                &s.outcome,
+                caps_tiles,
+                &mut self.mixed_boards,
+            );
+            index[k] = code;
+            if code <= -3 {
+                self.upload_run(page, slots, first, run, game)?;
+                run = game + 1;
             }
         }
         self.upload_run(page, slots, first, run, first + slots.len())
@@ -564,6 +642,18 @@ impl GpuBatch {
         )
     }
 
+    /// The scoreboard row of `slot` (made with `Outputs::scoreboard`), as the CPU batch's.
+    pub fn scoreboard(&mut self, slot: usize) -> Result<Option<Vec<i64>>, String> {
+        let x = self.device.exports();
+        self.read_slot(
+            x.scoreboard,
+            SCOREBOARD_LEN,
+            SCOREBOARD_LEN,
+            slot,
+            "scoreboard",
+        )
+    }
+
     /// The benchmark's on-device random policy into `actions`.
     pub fn random_actions(
         &mut self,
@@ -574,22 +664,22 @@ impl GpuBatch {
     }
 
     pub fn status(&self, slot: usize) -> Status {
-        assert!(!self.stale, "after step_device, sync before the host calls");
+        assert!(!self.stale, "after device calls, sync before the host calls");
         self.slots[slot].status
     }
 
     pub fn reason(&self, slot: usize) -> &str {
-        assert!(!self.stale, "after step_device, sync before the host calls");
+        assert!(!self.stale, "after device calls, sync before the host calls");
         &self.slots[slot].reason
     }
 
     pub fn winner(&self, slot: usize) -> i32 {
-        assert!(!self.stale, "after step_device, sync before the host calls");
+        assert!(!self.stale, "after device calls, sync before the host calls");
         self.slots[slot].winner
     }
 
     pub fn moves(&self, slot: usize) -> &[Row] {
-        assert!(!self.stale, "after step_device, sync before the host calls");
+        assert!(!self.stale, "after device calls, sync before the host calls");
         &self.slots[slot].moves
     }
 

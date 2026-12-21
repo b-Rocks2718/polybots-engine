@@ -86,7 +86,7 @@ This file goes from the top down:
 | --- | --- |
 | `frame/src/lib.rs` | value types shared by the crates: coordinates, actions, legal-list entries, attack previews |
 | `batch/src/lib.rs` | `Batch`: slots, `reset`, `step`, statuses, legal moves and views |
-| `batch/src/outputs.rs` | the batch's optional outputs (attack previews, a unit panel's defence, maximum health, movement and attack modifier, income, city work, units, siege and score, border edges, the progression lists, the other seat's view) and stepping by action-table slot |
+| `batch/src/outputs.rs` | the batch's optional outputs (attack previews, a unit panel's defence, maximum health, movement and attack modifier, income, city work, units, siege and score, border edges, hidden-enemy warning, the progression lists, the scoreboard, the other seat's view) and stepping by action-table slot |
 | `batch/src/table.rs` | the action table: its layout (`SCHEMA`), encoding a legal move to a slot and back, the legal mask |
 | `batch/src/bin/batch_bench.rs`, `table_check.rs` | CPU throughput benchmark; the action table's coverage over random games |
 | `gpu/kernel/` | the rules in C: one header per area, mirroring `src/` (`step.h`, `menu.h`, `view.h`, ...); `twin.c` builds them for the host, `device.cu` for CUDA |

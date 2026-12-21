@@ -193,6 +193,15 @@ int32_t ef_twin_progression(const EfGame *g, const EfTables *t, int32_t viewer, 
 int32_t ef_twin_progression_len(void) { return EF_PROGRESSION_LEN; }
 int32_t ef_twin_planes(void) { return EF_PLANES; }
 
+/* outputs.h ef_scoreboard_row for `viewer` on the host build: EF_SCOREBOARD_LEN int64 into `out` */
+int32_t ef_twin_scoreboard(const EfGame *g, int32_t viewer, int64_t *out, int64_t *arg) {
+    EfResult r = ef_game_check(g, g->tile_cap, g->unit_cap);
+    if (r.code == EF_OK) r = ef_scoreboard_row(g, viewer, out);
+    *arg = r.arg;
+    return r.code;
+}
+int32_t ef_twin_scoreboard_len(void) { return EF_SCOREBOARD_LEN; }
+
 /* outputs.h ef_other_view for the player to move; the view's viewer is EF_NONE when there is no
  * other seat */
 int32_t ef_twin_other_view(const EfGame *g, const EfTables *t, EfView *out, int64_t *arg) {

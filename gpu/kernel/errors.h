@@ -24,6 +24,7 @@
     X(EF_ERR_VIEW_EFFECT, "effect {} does not fit the view's bit set", 0) \
     X(EF_ERR_VIEW_MODE, "rules mode is not a small integer", 0) \
     X(EF_ERR_VIEW_TASK_COUNTER, "task counter is not a small integer", 0) \
+    X(EF_ERR_SCOREBOARD_ROWS, "a scoreboard larger than its rows", 0) \
     X(EF_ERR_UNKNOWN_TRIBE, "unknown tribe", 0) \
     X(EF_ERR_MISSING_PLAYER, "missing player", 0) \
     X(EF_ERR_MISSING_PLAYER_ID, "missing player {}", 0) \

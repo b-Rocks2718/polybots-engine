@@ -360,6 +360,9 @@ impl Batch {
         seat: i32,
         spec: &determinize::DeterminizeSpec<'_>,
     ) -> Result<(), String> {
+        if dst >= self.slots.len() {
+            return Err("dst slot out of range".into());
+        }
         let src_game = self
             .slots
             .get(src)
@@ -369,12 +372,42 @@ impl Batch {
             .ok_or("src slot has no game")?;
         let det = determinize::determinize_game(src_game, &self.tables, seat, spec)?;
         let t = &self.tables;
-        let d = self.slots.get_mut(dst).ok_or("dst slot out of range")?;
+        let d = &mut self.slots[dst];
         d.guarded(|slot| {
             slot.reason.clear();
             slot.seat = None;
             slot.view_kept = Default::default();
             slot.game = Some(det);
+            slot.refresh(t)
+        });
+        Ok(())
+    }
+
+    /// Build a fresh, engine-valid game in `dst` **purely from public view arrays + belief**
+    /// (never reading any source `Game`). Refuses the slot cleanly if engine invariants fail.
+    pub fn build_world_from_view(
+        &mut self,
+        dst: usize,
+        pub_view: &determinize::PublicViewSpec<'_>,
+        belief: &determinize::WorldBeliefSpec<'_>,
+        action_limit: i32,
+    ) -> Result<(), String> {
+        if dst >= self.slots.len() {
+            return Err("dst slot out of range".into());
+        }
+        let built = determinize::build_game_from_view_with_limit(
+            &self.tables,
+            pub_view,
+            belief,
+            action_limit,
+        )?;
+        let t = &self.tables;
+        let d = &mut self.slots[dst];
+        d.guarded(|slot| {
+            slot.reason.clear();
+            slot.seat = None;
+            slot.view_kept = Default::default();
+            slot.game = Some(built);
             slot.refresh(t)
         });
         Ok(())

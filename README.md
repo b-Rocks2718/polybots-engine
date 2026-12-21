@@ -58,8 +58,8 @@ macOS, Intel:
 
 From a clone of the repository, in its top folder:
 
-    pip install wheels/cuda/engine_fast-0.3.1-cp311-abi3-linux_x86_64.whl         # Linux x86_64, CPU and GPU (0.3.1)
-    pip install ./python                                                         # build 0.3.1 from source (needs Rust)
+    pip install wheels/cuda/engine_fast-0.4.0-cp311-abi3-linux_x86_64.whl         # Linux x86_64, CPU and GPU (0.4.0)
+    pip install ./python                                                         # build 0.4.0 from source (needs Rust)
 
 - The release's wheels (with their SHA-256 in its `SHA256SUMS`) are built and tested by
   `.github/workflows/wheels.yml` on GitHub's machines. Each was installed on a clean machine and
@@ -216,6 +216,7 @@ package. `ARCHITECTURE.md` lists what each one shows.
 
 ## Changes
 
+- **0.4.0:** new opt-in optional output `scoreboard` (`int64 [games, 4, 2]`, `SCOREBOARD_FIELDS = ["seat", "score"]`) on both CPU and GPU backends ([python/README.md](python/README.md#optional-outputs)), listing `(seat, score)` for every non-Nature player from Turn 0 (viewer first, then remaining seats ascending; `-1` in unused rows and non-playing slots; never exposes tribe, relation, stars, or cities); added zero-D2H `GpuBatch::reset_device` and routed Python GPU `Batch.reset` through it (host reads still sync on demand); added GPU `Batch.clone_pairs` and CPU `Batch.build_world_from_view`.
 - **0.3.1:** `Batch.load` (`wire::decode`) now decodes all 80 queued action kinds the engine
   executes, fixing a live-game refusal (`queued action of kind 30` / Explorer scout walk) when an
   Explorer discovers a Lighthouse and levels up a city mid-walk.

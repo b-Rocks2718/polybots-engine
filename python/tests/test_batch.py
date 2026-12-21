@@ -206,6 +206,12 @@ class BatchTest(unittest.TestCase):
                 engine_fast.Batch(games=1, size=size)
         with self.assertRaises(ValueError):
             batch.reset([0, 0], [1, 2], [7, 7])
+        # an empty reset changes nothing
+        before_status = batch.status().copy()
+        before_moves = batch.moves()[1].copy()
+        batch.reset([], [], [7, 7])
+        np.testing.assert_array_equal(batch.status(), before_status)
+        np.testing.assert_array_equal(batch.moves()[1], before_moves)
         self.assertEqual(engine_fast.KINDS["Resign"], RESIGN)
         self.assertEqual(engine_fast.APPLIED[2], "rejected")
 
@@ -260,6 +266,7 @@ HOST_OUTPUTS = {
     "city_score": (np.int32, "cells"),
     "income": (np.int32, None),
     "progression": (np.int32, engine_fast.PROGRESSION_LEN),
+    "scoreboard": (np.int64, (4, 2)),
 }
 
 
@@ -283,7 +290,14 @@ class OutputsTest(unittest.TestCase):
             status = batch.status()
             out = host_outputs(batch)
             for name, (dtype, width) in HOST_OUTPUTS.items():
-                shape = (games + 1,) if width is None else (games + 1, size * size if width == "cells" else width)
+                if width is None:
+                    shape = (games + 1,)
+                elif width == "cells":
+                    shape = (games + 1, size * size)
+                elif isinstance(width, tuple):
+                    shape = (games + 1, *width)
+                else:
+                    shape = (games + 1, width)
                 self.assertEqual((out[name].dtype, out[name].shape), (dtype, shape), name)
                 # slots not playing (the last one is never started) have none
                 self.assertTrue((out[name][status != 1] == -1).all(), name)
@@ -303,6 +317,19 @@ class OutputsTest(unittest.TestCase):
             city = tiles[:, engine_fast.TILE_PLANES.index("improvement")] == 1
             self.assertTrue(((out["city_score"] >= 0) == (explored & city)).all())
             self.assertTrue(((out["border_edges"] >= 0) == explored).all())
+            # scoreboard lists viewer first, then all other non-Nature seats in ascending order
+            sb = out["scoreboard"]
+            for g in range(games + 1):
+                if status[g] != 1:
+                    continue
+                v_seat = int(scalars[g, engine_fast.SCALAR_FIELDS.index("viewer")])
+                seats = sb[g, :, 0].tolist()
+                self.assertEqual(seats[0], v_seat)
+                expected_others = sorted(s for s in (1, 2, 3) if s != v_seat)
+                self.assertEqual(seats[1:3], expected_others)
+                self.assertEqual(seats[3], -1)
+                self.assertEqual(int(sb[g, 3, 1]), -1)
+                self.assertTrue((sb[g, :3, 1] >= 0).all())
             shown += int(panel.sum())
             offsets, moves = batch.moves()
             batch.step(choose(offsets, moves, status, rng))
@@ -323,6 +350,36 @@ class OutputsTest(unittest.TestCase):
         # the embassy rows follow the player rows
         embassy = row[-8:].reshape(4, 2)
         self.assertTrue(((embassy[:, 0] >= 0) == (players[0, :, 0] >= 0)).all())
+
+    def test_scoreboard_unmet_turn0_and_zero_overhead_when_omitted(self):
+        self.assertEqual(list(engine_fast.SCOREBOARD_FIELDS), ["seat", "score"])
+        self.assertIn("scoreboard", engine_fast.OUTPUTS)
+        # 2p, 3p, and 4p Turn 0: view.players keeps unmet players absent while scoreboard lists
+        # every non-Nature seat viewer-first then ascending by seat, with -1 in unused rows.
+        for tribes in ([7, 4], [7, 4, 16], [7, 4, 16, 17]):
+            n_seats = len(tribes)
+            with_sb = engine_fast.Batch(games=2, size=11, outputs=("scoreboard",))
+            without_sb = engine_fast.Batch(games=2, size=11)
+            for b in (with_sb, without_sb):
+                b.reset(np.array([0]), np.array([42]), tribes)
+            t1, sc1, pl1, te1 = with_sb.views()
+            t0, sc0, pl0, te0 = without_sb.views()
+            for a, b in ((t1, t0), (sc1, sc0), (pl1, pl0), (te1, te0)):
+                self.assertTrue(np.array_equal(a, b))
+            # Unmet opponents stay absent from view.players on Turn 0
+            self.assertEqual(pl1[0, 0, 0], 1)
+            self.assertTrue((pl1[0, 1:, :] == -1).all())
+            sb = with_sb.scoreboard()
+            self.assertEqual((sb.dtype, sb.shape), (np.int64, (2, 4, 2)))
+            self.assertEqual(sb[0, :n_seats, 0].tolist(), list(range(1, n_seats + 1)))
+            self.assertTrue((sb[0, :n_seats, 1] > 0).all())
+            self.assertEqual(int(sb[0, 0, 1]), int(pl1[0, 0, engine_fast.PLAYER_FIELDS.index("score")]))
+            if n_seats < 4:
+                self.assertTrue((sb[0, n_seats:, :] == -1).all())
+            # Empty slot 1 stays -1 throughout
+            self.assertTrue((sb[1] == -1).all())
+            with self.assertRaisesRegex(ValueError, "scoreboard"):
+                without_sb.scoreboard()
 
     def test_an_output_not_asked_for_is_refused(self):
         batch = engine_fast.Batch(games=1, size=11, outputs=("income",))
@@ -347,7 +404,14 @@ class OutputsTest(unittest.TestCase):
         arrays = gpu.device_arrays()
         cells = size * size
         for name, (_, width) in HOST_OUTPUTS.items():
-            shape = (games,) if width is None else (games, cells if width == "cells" else width)
+            if width is None:
+                shape = (games,)
+            elif width == "cells":
+                shape = (games, cells)
+            elif isinstance(width, tuple):
+                shape = (games, *width)
+            else:
+                shape = (games, width)
             self.assertEqual(tuple(arrays[name].shape), shape, name)
         rng = np.random.default_rng(5)
         for call in range(80):
@@ -359,6 +423,42 @@ class OutputsTest(unittest.TestCase):
             m = choose(offsets, moves, status, rng)
             cpu.step(m)
             gpu.step(m)
+
+    def test_gpu_reset_avoids_host_readback_and_syncs_on_demand(self):
+        games, size = 4, 11
+        try:
+            gpu = engine_fast.Batch(games=games, size=size, backend="gpu", outputs=("scoreboard",))
+        except ValueError as e:
+            self.skipTest(str(e))
+        cpu = engine_fast.Batch(games=games, size=size, outputs=("scoreboard",))
+        t0 = gpu.traffic()
+        gpu.reset([], [], [7, 7])
+        self.assertEqual(gpu.traffic(), t0)
+        # Resetting valid slots + a host-refused slot copies zero bytes back to the host.
+        for b in (cpu, gpu):
+            b.reset([0, 1, 2], [31, 32, 33], [7, 4])
+            b.reset([3], [34], [7])  # 1-seat config refused on host
+        _, d2h = gpu.traffic()
+        self.assertEqual(d2h, 0)
+        # First host read is `views()` (while stale): transparently syncs and matches CPU.
+        for a, b in zip(gpu.views(), cpu.views()):
+            np.testing.assert_array_equal(a, b)
+        np.testing.assert_array_equal(gpu.status(), cpu.status())
+        self.assertEqual(int(gpu.status()[3]), 4)
+        self.assertEqual(gpu.reason(3), cpu.reason(3))
+        self.assertIn("scope", gpu.reason(3))
+        np.testing.assert_array_equal(gpu.scoreboard(), cpu.scoreboard())
+        np.testing.assert_array_equal(gpu.moves()[1], cpu.moves()[1])
+        # Mid-loop reset copies zero bytes to host, and `step()` as first host call syncs cleanly.
+        _, d2h_before = gpu.traffic()
+        for b in (cpu, gpu):
+            b.reset([1, 3], [41, 42], [7, 4])
+        _, d2h_after = gpu.traffic()
+        self.assertEqual(d2h_after - d2h_before, 0)
+        choice = np.array([0, 0, engine_fast.SKIP, 0], dtype=np.int32)
+        np.testing.assert_array_equal(gpu.step(choice), cpu.step(choice))
+        np.testing.assert_array_equal(gpu.status(), cpu.status())
+        np.testing.assert_array_equal(gpu.scoreboard(), cpu.scoreboard())
 
 
 class OtherView(unittest.TestCase):

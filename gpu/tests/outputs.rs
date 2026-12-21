@@ -10,8 +10,10 @@ use engine_fast::state::{Game, Xy};
 use engine_fast::tables::Tables;
 use engine_fast::view::{self, View};
 use engine_fast::{menu, step};
-use engine_fast_batch::outputs::{city_score_plane, progression_row, Plane, PROGRESSION_LEN};
-use engine_fast_gpu::outputs::{twin_progression, twin_queries};
+use engine_fast_batch::outputs::{
+    city_score_plane, progression_row, scoreboard_row, Plane, PROGRESSION_LEN, SCOREBOARD_LEN,
+};
+use engine_fast_gpu::outputs::{twin_progression, twin_queries, twin_scoreboard};
 use engine_fast_gpu::{state as device, tables};
 
 const CATALOG: &str = include_str!("../../rules/rules-124.json");
@@ -94,6 +96,11 @@ fn compare(g: &Game, t: &Tables, flat: &tables::DeviceTables, viewer: i32) -> Re
     progression_row(g, &v, &mut want)?;
     if twin_progression(&block, flat, viewer)? != want {
         return Err("progression".into());
+    }
+    let mut want_sb = vec![0i64; SCOREBOARD_LEN];
+    scoreboard_row(g, viewer, &mut want_sb)?;
+    if twin_scoreboard(&block, flat, viewer)? != want_sb {
+        return Err("scoreboard".into());
     }
     Ok(())
 }
@@ -288,6 +295,82 @@ fn hidden_enemy_nearby_matches_cpu_on_host_build() {
         });
     }
     assert!(detected > 0, "expected adjacent invisible enemy detections");
+}
+
+/// Directed check for `scoreboard` on both CPU and host GPU build: Turn 0 lists all non-Nature
+/// players viewer-first then ascending by seat (even while unmet, wiped, or stored out of order),
+/// and mutating an unmet player's tribe/stars/cities with fixed score changes zero entries.
+#[test]
+fn scoreboard_matches_cpu_on_host_build_including_unmet_and_reordered() {
+    let t = Tables::compile(CATALOG).unwrap();
+    let flat = tables::DeviceTables::new(&t).unwrap();
+    let cfg = Config {
+        rules: 124,
+        seed: 83,
+        size: 11,
+        map: 2,
+        mode: 4,
+        tribes: vec![7, 4, 16, 17],
+        action_limit: 100,
+    };
+    let mut g = reset::reset(&cfg, CATALOG, &t).unwrap();
+    for viewer in [1, 2, 3, 4] {
+        compare(&g, &t, &flat, viewer).unwrap();
+    }
+    // Reverse g.players order, mark seat 4 wiped/resigned, and mutate unmet player fields.
+    g.players.reverse();
+    let idx4 = g.players.iter().position(|p| p.action.id == 4).unwrap();
+    g.players[idx4].wiped_at_command = 5;
+    g.players[idx4].resigned_at_command = 5;
+    let block_before = device::to_device(&g).unwrap();
+    let before = twin_scoreboard(&block_before, &flat, 2).unwrap();
+    assert_eq!(before[0], 2);
+    assert_eq!([before[2], before[4], before[6]], [1, 3, 4]);
+    compare(&g, &t, &flat, 2).unwrap();
+
+    let idx3 = g.players.iter().position(|p| p.action.id == 3).unwrap();
+    g.players[idx3].tribe = 9;
+    g.players[idx3].action.currency = 777;
+    g.players[idx3].cities = 5;
+    let block_after = device::to_device(&g).unwrap();
+    let after = twin_scoreboard(&block_after, &flat, 2).unwrap();
+    assert_eq!(after, before);
+    compare(&g, &t, &flat, 2).unwrap();
+
+    // Large u32 scores (> i32::MAX) survive losslessly on both CPU and host GPU build.
+    let big = i64::from(u32::MAX);
+    g.players[idx3].score = big;
+    let block_big = device::to_device(&g).unwrap();
+    let got_big = twin_scoreboard(&block_big, &flat, 2).unwrap();
+    let mut want_big = vec![0i64; SCOREBOARD_LEN];
+    scoreboard_row(&g, 2, &mut want_big).unwrap();
+    assert_eq!(got_big, want_big);
+    assert_eq!(got_big[4], 3);
+    assert_eq!(got_big[5], big);
+
+    // Missing viewer and Nature (255) viewer refuse with matching CPU & host GPU error text.
+    for bad_viewer in [99, NATURE] {
+        assert_eq!(
+            twin_scoreboard(&block_big, &flat, bad_viewer).unwrap_err(),
+            scoreboard_row(&g, bad_viewer, &mut want_big).unwrap_err()
+        );
+    }
+
+    // More than 4 non-Nature players (5 seats, fitting EF_MAX_PLAYERS) refuses with matching text.
+    let mut five = g.clone();
+    five.players.retain(|p| p.action.id != NATURE);
+    let mut p5 = five.players[0];
+    p5.action.id = 5;
+    five.players.push(p5);
+    let block_five = device::to_device(&five).unwrap();
+    assert_eq!(
+        twin_scoreboard(&block_five, &flat, 1).unwrap_err(),
+        "a scoreboard larger than its rows"
+    );
+    assert_eq!(
+        twin_scoreboard(&block_five, &flat, 1).unwrap_err(),
+        scoreboard_row(&five, 1, &mut want_big).unwrap_err()
+    );
 }
 
 /// `g` with units of another seat the viewer is not at peace with made invisible: every such

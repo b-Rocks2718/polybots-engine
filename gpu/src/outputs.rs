@@ -5,7 +5,7 @@ use crate::state::{Block, EfGame};
 use crate::tables::{DeviceTables, EfTables};
 use crate::view::{EfView, Views};
 use engine_fast::view::View;
-use engine_fast_batch::outputs::{Plane, PROGRESSION_LEN};
+use engine_fast_batch::outputs::{Plane, PROGRESSION_LEN, SCOREBOARD_LEN};
 
 extern "C" {
     fn ef_twin_queries(
@@ -27,6 +27,8 @@ extern "C" {
     ) -> i32;
     fn ef_twin_progression_len() -> i32;
     fn ef_twin_planes() -> i32;
+    fn ef_twin_scoreboard(g: *const EfGame, viewer: i32, out: *mut i64, arg: *mut i64) -> i32;
+    fn ef_twin_scoreboard_len() -> i32;
     fn ef_twin_other_view(
         g: *const EfGame,
         t: *const EfTables,
@@ -100,6 +102,21 @@ pub fn twin_progression(g: &Block, t: &DeviceTables, viewer: i32) -> Result<Vec<
             &mut arg,
         )
     };
+    if code != 0 {
+        return Err(t.error_text(code, arg));
+    }
+    Ok(out)
+}
+
+/// `viewer`'s scoreboard row by the host build (`SCOREBOARD_LEN` i64s: `(seat, score)` pairs,
+/// viewer first then ascending by seat, -1 past the end).
+pub fn twin_scoreboard(g: &Block, t: &DeviceTables, viewer: i32) -> Result<Vec<i64>, String> {
+    // SAFETY: a constant
+    assert_eq!(unsafe { ef_twin_scoreboard_len() } as usize, SCOREBOARD_LEN);
+    let mut out = vec![0i64; SCOREBOARD_LEN];
+    let mut arg = 0;
+    // SAFETY: a whole block and one row of SCOREBOARD_LEN i64s.
+    let code = unsafe { ef_twin_scoreboard(g.as_ptr(), viewer, out.as_mut_ptr(), &mut arg) };
     if code != 0 {
         return Err(t.error_text(code, arg));
     }

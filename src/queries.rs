@@ -21,7 +21,9 @@
 //! - `income`: an embassy's income reads the foreign capital;
 //! - `city_score`: a foreign city's population progress, which the view keeps to own cities;
 //! - `unit_stats`: a foreign unit's effects, and its owner's techs through its defence bonus;
-//! - `names`: the home city of a unit, which may be unexplored.
+//! - `names`: the home city of a unit, which may be unexplored;
+//! - `scoreboard`: every non-Nature player's seat id and current score from Turn 0, including
+//!   unmet players, without exposing unmet tribes or diplomacy.
 
 // a tile's index addresses the board and every output buffer alike
 #![allow(clippy::needless_range_loop)]
@@ -313,6 +315,27 @@ pub fn hidden_enemy_nearby(g: &Game, viewer: i32, out: &mut Vec<i16>) {
         }
         out[i] = i16::from(warn);
     }
+}
+
+/// `scoreboard`: `(seat_id, score)` for every non-Nature player in the match, viewer first then
+/// remaining non-Nature players in ascending seat order. Reads strictly player ids and scores
+/// (never tribe, relation, stars, cities, or tiles).
+pub fn scoreboard(g: &Game, viewer: i32, out: &mut Vec<[i64; 2]>) -> Result<(), String> {
+    if viewer == NATURE {
+        return Err("view for a missing player".into());
+    }
+    let me = g.player(viewer).ok_or("view for a missing player")?;
+    out.clear();
+    out.push([i64::from(me.action.id), me.score]);
+    let mut others: Vec<[i64; 2]> = g
+        .players
+        .iter()
+        .filter(|p| p.action.id != viewer && p.action.id != NATURE)
+        .map(|p| [i64::from(p.action.id), p.score])
+        .collect();
+    others.sort_by_key(|row| row[0]);
+    out.extend(others);
+    Ok(())
 }
 
 /// The city on tile `i` as the viewer's board shows one.
