@@ -339,6 +339,11 @@ EF_FN EfResult ef_replay(EfConnectWork *w, int32_t tiles, int32_t start) {
         for (int q = 0; q < w->lens[i]; q++) {
             int32_t n = w->lists[i][q];
             if (!w->visited[n]) {
+                /* Modified for the v5 evaluation. After pop k there are only
+                 * EF_DEQUEUE_CAP - (k + 1) pops left. In this FIFO every further
+                 * entry is beyond the game's limit. Keep the exact readable prefix,
+                 * including duplicates, without changing the order of visits. */
+                if ((uint32_t)size >= EF_DEQUEUE_CAP - (k + 1u)) break;
                 if (size >= EF_CONNECTION_QUEUE) return ef_err(EF_ERR_CONNECTION_QUEUE_FULL, 0);
                 w->queue[tail] = (uint16_t)n; tail = (tail + 1) % EF_CONNECTION_QUEUE; size += 1;
                 if (!w->waiting[n]) { w->waiting[n] = 1; unvisited_waiting += 1; }

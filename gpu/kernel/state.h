@@ -27,9 +27,10 @@
 #define EF_MAX_TASKS 10
 #define EF_MAX_TRIGGERS 8
 #define EF_NAMING_SEEDS 1024
-/* queued actions, kept between decisions and used as the stack inside a step (at most 70 in
- * 5 900 measured games) */
-#define EF_MAX_ACTIONS 128
+/* Modified for v5. The 128-entry limit refused a 20x20 game. Allow a
+ * board-wide burst plus deferred actions at the tested sizes (up to 20x20).
+ * Keep the bounds check in ef_push and the Rust layout in sync. */
+#define EF_MAX_ACTIONS 512
 #define EF_NONE (-1)
 /* unit slots go in int16 fields (tile.unit_n) */
 #ifdef __cplusplus
