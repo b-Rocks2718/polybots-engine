@@ -1351,6 +1351,7 @@ impl Batch {
         hidden_unit_health=None,
         opp_explored=None,
         action_limit=1200,
+        peace_offers=vec![],
     ))]
     fn build_world_from_view(
         &mut self,
@@ -1390,6 +1391,7 @@ impl Batch {
         hidden_unit_health: Option<PyArrayLike1<'_, i16, AllowTypeChange>>,
         opp_explored: Option<PyArrayLikeDyn<'_, u8, AllowTypeChange>>,
         action_limit: i32,
+        peace_offers: Vec<i32>,
     ) -> PyResult<()> {
         let size = self.size;
         if size <= 0 {
@@ -1461,6 +1463,7 @@ impl Batch {
             pending_kind,
             pending_tile,
             pending_opponent,
+            peace_offers: &peace_offers,
         };
         let belief = batch::determinize::WorldBeliefSpec {
             terrain: &terrain_v,

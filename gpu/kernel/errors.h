@@ -122,7 +122,6 @@
     X(EF_ERR_CONNECTION_TILE, "connection tile", 0) \
     X(EF_ERR_CONNECTION_IMPROVEMENT, "connection without an improvement", 0) \
     X(EF_ERR_ROUTE_OPEN_FULL, "the device route search list is full", 0) \
-    X(EF_ERR_CONNECTION_QUEUE_FULL, "the device connection queue is full", 0) \
     X(EF_ERR_TRAIN_TILE, "train tile", 0) \
     X(EF_ERR_EMBARK_TILE, "embark tile", 0) \
     X(EF_ERR_EMBARK_NO_UNIT, "embark with no unit", 0) \
@@ -214,7 +213,7 @@ static inline const char *ef_error_text(int code) {
 static inline int ef_error_is_capacity(int code) {
     switch (code) {
     case EF_ERR_ACTIONS_FULL: case EF_ERR_UNITS_FULL: case EF_ERR_TRIGGERS_FULL: case EF_ERR_OPEN_LIST_FULL:
-    case EF_ERR_ROUTE_OPEN_FULL: case EF_ERR_CONNECTION_QUEUE_FULL: case EF_ERR_WORD_FULL: case EF_ERR_ROWS_FULL:
+    case EF_ERR_ROUTE_OPEN_FULL: case EF_ERR_WORD_FULL: case EF_ERR_ROWS_FULL:
     case EF_ERR_UNLOCKED_FULL: case EF_ERR_REBEL_SPOTS_FULL: case EF_ERR_FIELD_RANGE: case EF_ERR_CONTINENTS_FULL:
     case EF_ERR_CONTINENTS: return 1;
     default: return 0;

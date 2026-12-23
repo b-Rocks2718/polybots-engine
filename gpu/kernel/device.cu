@@ -78,7 +78,7 @@ __global__ void k_menu_init(EfMenu *menus, EfCaps caps, int count) {
  * `cells` int16 per slot, the income one int32 per slot, the city score `cells` int32 per slot,
  * the progression EF_PROGRESSION_LEN int32 per slot, the scoreboard EF_SCOREBOARD_LEN int64 per
  * slot. Kept in device memory behind one pointer: EfOut, passed by value to every slot kernel,
- * stays the size it had before these outputs (a larger EfOut made k_slots fault on the 3090,
+ * stays the size it had before these outputs (a larger EfOut made the slot kernel fault on the 3090,
  * CUDA error 700, with nothing asked for). */
 typedef struct EfOptional {
     int16_t *planes[EF_PLANES];
@@ -743,7 +743,12 @@ fallback:
     __syncwarp();
     {
         EfResult r = ef_ok();
-        if (lane == 0) r = ef_menu(g, t, w, m);
+        if (lane == 0) {
+            const int32_t tried = m->len;
+            r = ef_menu(g, t, w, m);
+            /* a shorter list than the attempt's: the epilogue clears only up to the list's end */
+            for (int32_t k = m->len; k < tried; k++) memset(&EF_ROWS(m)[k], 0, sizeof(EfRow));
+        }
         __syncwarp();
         return ef_bcast_res(r);
     }
@@ -1006,7 +1011,7 @@ static cudaError_t ef_put_tables(EfTables *d_tables, const EfTables *tables, int
     if (!copy) return cudaErrorMemoryAllocation;
     memcpy(copy, tables, sizeof(EfTables));
     size_t n = count > 0 ? (size_t)count : 0;
-    /* one region per thread, as large as the largest kind (movement.h EF_SCRATCH_TAKE) */
+    /* one region per game or thread of a launch, as large as the largest kind (movement.h EF_SCRATCH_TAKE) */
     size_t size = sizeof(EfSearch);
     if (sizeof(EfRouteWork) > size) size = sizeof(EfRouteWork);
     if (sizeof(EfConnectWork) > size) size = sizeof(EfConnectWork);
@@ -1660,8 +1665,7 @@ int ef_cuda_menus(const EfGame *games, int32_t count, int32_t tile_cap, int32_t 
 
 /* the persistent batch: one decision in every slot still playing, the moves set by
  * ef_cuda_set_moves; the blocks stay on the device */
-int ef_cuda_run_advance(EfDevice *d, int32_t threads) {
-    if (threads <= 0 || threads > 1024) return (int)cudaErrorInvalidValue;
+int ef_cuda_run_advance(EfDevice *d) {
     if (d->games == 0) return 0;
     k_checked_advance<<<(unsigned)d->games, EF_ADVANCE_BLOCK>>>(
         d->d_games, d->caps, d->games, d->d_tables, d->d_moves, d->d_checks, d->d_results, d->d_elapsed);
@@ -1685,9 +1689,8 @@ int ef_cuda_download(EfDevice *d, int32_t slot, EfGame *game) {
     return (int)ef_copy(d, game, (char *)d->d_games + (size_t)slot * d->stride, d->stride, cudaMemcpyDeviceToHost);
 }
 
-/* Run every slot by `index` (see k_slots) and wait. */
-int ef_cuda_run_slots(EfDevice *d, const int32_t *index, int32_t threads) {
-    if (threads <= 0 || threads > 1024) return (int)cudaErrorInvalidValue;
+/* Run every slot by `index` (see k_slots_advance) and wait. */
+int ef_cuda_run_slots(EfDevice *d, const int32_t *index) {
     cudaError_t w = cudaDeviceSynchronize();   /* as ef_cuda_upload */
     if (w != cudaSuccess) return (int)w;
     cudaError_t e = ef_copy(d, d->d_index, index, (size_t)d->games * sizeof(int32_t), cudaMemcpyHostToDevice);
@@ -1797,14 +1800,14 @@ int ef_cuda_on_device(uint64_t ptr) {
     return (a.type == cudaMemoryTypeDevice || a.type == cudaMemoryTypeManaged) && a.device == 0;
 }
 
-/* One decision per slot from `actions`, int32 per slot in device memory (k_device_step), queued
+/* One decision per slot from `actions`, int32 per slot in device memory (k_step_advance, k_step_refresh_warp), queued
  * on the batch's stream with the copy of its status word, without waiting: ef_cuda_step_wait
  * returns the word. The batch's earlier work on the default stream runs first (a blocking
  * stream); `actions` must be complete by then, written on the default stream or this batch's
  * stream (ef_cuda_random_actions) or waited for by the caller. One launch at a time. Only
  * work on non-blocking streams runs beside it: the default stream's waits for it. */
-int ef_cuda_step_launch(EfDevice *d, uint64_t actions, int32_t threads) {
-    if (threads <= 0 || threads > 1024 || d->in_flight) return (int)cudaErrorInvalidValue;
+int ef_cuda_step_launch(EfDevice *d, uint64_t actions) {
+    if (d->in_flight) return (int)cudaErrorInvalidValue;
     cudaError_t e = cudaMemsetAsync(d->d_word, 0, 2 * sizeof(uint32_t), d->stream);
     if (e != cudaSuccess) return (int)e;
     if (d->games > 0) {
@@ -1835,10 +1838,10 @@ int ef_cuda_step_wait(EfDevice *d, uint32_t *word) {
 
 /* ef_cuda_step_launch and its wait, after the work of every other user of the device (a policy
  * on another stream) */
-int ef_cuda_step_device(EfDevice *d, uint64_t actions, int32_t threads, uint32_t *word) {
+int ef_cuda_step_device(EfDevice *d, uint64_t actions, uint32_t *word) {
     cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) return (int)e;
-    int r = ef_cuda_step_launch(d, actions, threads);
+    int r = ef_cuda_step_launch(d, actions);
     return r != 0 ? r : ef_cuda_step_wait(d, word);
 }
 

@@ -18,6 +18,7 @@ const CATALOG: &str = include_str!("../../rules/rules-124.json");
 const RESIGN: i32 = 35;
 const END_TURN: i32 = 15;
 const CITY_REWARD: i32 = 11;
+const PEACE_TREATY: i32 = 27;
 const PEACE_REPLY: i32 = 28;
 const MOVE: i32 = 6;
 const ATTACK: i32 = 2;
@@ -72,6 +73,7 @@ struct ExtractedPublic {
     pending_kind: Option<i32>,
     pending_tile: Option<i32>,
     pending_opponent: Option<i32>,
+    peace_offers: Vec<i32>,
 }
 
 fn extract_public(batch: &Batch, slot: usize) -> ExtractedPublic {
@@ -118,6 +120,7 @@ fn extract_public(batch: &Batch, slot: usize) -> ExtractedPublic {
         pending_kind,
         pending_tile,
         pending_opponent,
+        peace_offers: vec![],
     }
 }
 
@@ -213,6 +216,7 @@ impl ExtractedPublic {
             pending_kind: self.pending_kind,
             pending_tile: self.pending_tile,
             pending_opponent: self.pending_opponent,
+            peace_offers: &self.peace_offers,
         }
     }
 }
@@ -1085,6 +1089,7 @@ fn invalid_inputs_return_clear_errors() {
         pending_kind: None,
         pending_tile: None,
         pending_opponent: None,
+        peace_offers: &[],
     };
     assert!(build_game_from_view(&tables, &bad, &belief.as_spec()).is_err());
 
@@ -1190,6 +1195,7 @@ fn pending_triggers_from_scalars_and_explored_water_dinghy() {
         pending_kind: None,
         pending_tile: None,
         pending_opponent: None,
+        peace_offers: &[],
     };
     sim.build_world_from_view(1, &spec_city, &belief.as_spec(), 1200)
         .unwrap();
@@ -2108,4 +2114,89 @@ fn a_built_world_feeds_the_shadow_loader_and_the_state_loader() {
             "{what}: the loaded world"
         );
     }
+}
+
+/// A peace offer the viewer has made leaves PeaceTreaty out of its legal moves until the opponent
+/// has had a turn; a world told of the offer does the same, and hands it to the opponent.
+#[test]
+fn the_viewers_peace_offer_is_kept() {
+    let tables = Tables::compile(CATALOG).unwrap();
+    let mut real = Batch::new(CATALOG, 1, 1).unwrap();
+    let cfg = Config {
+        rules: 124,
+        seed: 77,
+        size: 11,
+        map: 2,
+        mode: 4,
+        tribes: vec![9, 2],
+        action_limit: 400,
+    };
+    real.reset(&[(0, cfg)]).unwrap();
+    let mut seen = extract_public(&real, 0);
+    // the viewer has met seat 2 (tribe 2, no peace) and has every tech
+    seen.players[..PLAYER_FIELDS.len()].copy_from_slice(&[2, 2, 0, 100]);
+    seen.tech = (0..tables.techs.len() as i16).collect();
+    let cells = (seen.width * seen.height) as usize;
+    let belief = OwnedBelief::blank(cells, real.tech_ids(), 1, 2, 5);
+    let mut sim = Batch::new(CATALOG, 1, 1).unwrap();
+    let mut offers = |seen: &ExtractedPublic| {
+        sim.build_world_from_view(0, &seen.as_spec(2, 4, false), &belief.as_spec(), 1200)?;
+        assert_eq!(sim.status(0), Status::Playing, "{}", sim.reason(0));
+        assert!(sim.game(0).unwrap().tiles.iter().all(|x| x.continent.is_none()));
+        let end = sim.moves(0).iter().position(|m| m[0] == END_TURN).unwrap();
+        let rows = sim.moves(0).iter().filter(|m| m[0] == PEACE_TREATY).count();
+        sim.step(&[end as i32], &mut [Applied::Skipped])?;
+        let asked = sim.moves(0).iter().any(|m| m[0] == PEACE_REPLY);
+        Ok::<_, String>((rows, asked))
+    };
+    assert_eq!(offers(&seen), Ok((1, false)));
+    seen.peace_offers = vec![2];
+    assert_eq!(offers(&seen), Ok((0, true)));
+    // the menu offers peace only to a met opponent, out of peace
+    seen.peace_offers = vec![3];
+    assert!(offers(&seen).is_err());
+    seen.peace_offers = vec![2];
+    seen.players[2] = i64::from(PEACE);
+    assert!(offers(&seen).is_err());
+    seen.players[0] = -1;
+    assert!(offers(&seen).is_err());
+}
+
+/// The view shows no level for a fungus; it is grown, so that it gives its city nothing more.
+#[test]
+fn fungi_are_grown() {
+    let tables = Tables::compile(CATALOG).unwrap();
+    let fungi = tables.improvements.id("fungi").unwrap() as i16;
+    let mut real = Batch::new(CATALOG, 1, 1).unwrap();
+    let cfg = Config {
+        rules: 124,
+        seed: 77,
+        size: 11,
+        map: 2,
+        mode: 4,
+        tribes: vec![17, 2],
+        action_limit: 400,
+    };
+    real.reset(&[(0, cfg)]).unwrap();
+    let mut seen = extract_public(&real, 0);
+    let cells = (seen.width * seen.height) as usize;
+    let at = (0..cells)
+        .find(|&i| {
+            let plane = |p: usize| seen.tiles[p * cells + i];
+            plane(0) > 0 && plane(4) <= 0 && plane(6) == 1 && plane(1) == 3
+        })
+        .expect("an own field with nothing on it");
+    seen.tiles[4 * cells + at] = fungi;
+    seen.tiles[3 * cells + at] = 0;
+    let belief = OwnedBelief::blank(cells, real.tech_ids(), 1, 2, 5);
+    let level = |seen: &ExtractedPublic| {
+        let mut sim = Batch::new(CATALOG, 1, 1).unwrap();
+        sim.build_world_from_view(0, &seen.as_spec(2, 4, false), &belief.as_spec(), 1200)
+            .unwrap();
+        sim.game(0).unwrap().tiles[at].improvement.unwrap().level
+    };
+    assert_eq!(level(&seen), 1);
+    // with every tech, Microbes among them
+    seen.tech = (0..tables.techs.len() as i16).collect();
+    assert_eq!(level(&seen), 2);
 }

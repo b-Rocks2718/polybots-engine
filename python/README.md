@@ -43,7 +43,7 @@ macOS, Intel:
     pip install https://github.com/polybots-dev/polybots-engine/releases/download/v0.2.0/engine_fast-0.2.0-cp311-abi3-macosx_11_0_x86_64.whl
 
 Those packages are upstream's builds: they have none of this fork's search calls (`copy_slots`,
-`snapshot`, `load_view`, `max_moves`, ...). This fork is version `0.4.0+m3` and keeps no built
+`snapshot`, `load_view`, `max_moves`, ...). This fork is version `0.5.0+m3` and keeps no built
 wheel in the repository: build it from source, as below.
 
 The release's Linux wheels need glibc 2.28 or later (Ubuntu 22.04: use its `python3.11`

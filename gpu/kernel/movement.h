@@ -467,7 +467,7 @@ EF_BIG EfResult ef_profile_with(const EfGame *g, const EfTables *t, const EfUnit
 
 /* The calling thread's scratch of type T: a search's arrays are too large for a GPU thread's
  * stack, which the runtime reserves for every thread that can be resident. On the device one
- * region per thread holds whichever of the three kinds (EfSearch, EfRouteWork, EfConnectWork)
+ * region per thread, or per game where a warp steps it (advance_warp.h), holds whichever of the three kinds (EfSearch, EfRouteWork, EfConnectWork)
  * is in use, so no two may be live at once; the host build keeps a thread-local one of each
  * and counts every take while another is held (ef_twin_scratch_overlaps), which the tests and
   * the long runs require to stay zero. Every EF_SCRATCH_TAKE is followed by EF_SCRATCH_GIVE

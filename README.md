@@ -254,6 +254,11 @@ package. `ARCHITECTURE.md` lists what each one shows.
 
 ## Changes
 
+- **0.5.0** (upstream): games step faster, most of all late in a game, with identical results. Long Cymanti
+  turns no longer stop a game. `Batch.build_world_from_view` has several fixes and a new optional
+  argument, `peace_offers`. Batches use more memory than in 0.4.0, and copying games is slower.
+  Several of these changes come from
+  [b-Rocks2718's fork](https://github.com/b-Rocks2718/polybots-engine); see `NOTICE`.
 - **0.4.0+m3:** upstream 0.4.0 merged into this fork. `scoreboard` is an optional output on both
   backends, and every slot copy and snapshot on the GPU carries it. The GPU's `clone_pairs` copies
   the same list of per-slot arrays as `copy_slots`, so it follows `max_moves`. `clone_slots`,

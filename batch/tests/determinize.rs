@@ -2,8 +2,10 @@
 //! `clone_slot` and `load_view_of`: ways to a search root that do not disturb each other.
 
 use engine_fast::contract;
+use engine_fast::menu::menu;
 use engine_fast::reset::{reset, Config};
-use engine_fast::state::{Game, Relation, Xy, PEACE};
+use engine_fast::state::{Game, Improvement, Message, Relation, Xy, PEACE};
+use engine_fast::step::advance;
 use engine_fast::tables::Tables;
 use engine_fast::view::{self, View, TILE_PLANES};
 use engine_fast_batch::determinize::{determinize_game, DeterminizeSpec};
@@ -12,6 +14,9 @@ use engine_fast_batch::{Applied, Batch, Status, SKIP};
 
 const CATALOG: &str = include_str!("../../rules/rules-124.json");
 const GAMES: usize = 6;
+const EXAMINE_RUINS: i32 = 14;
+const END_TURN: i32 = 15;
+const PEACE_TREATY: i32 = 27;
 
 fn config(k: usize) -> Config {
     Config {
@@ -463,7 +468,7 @@ fn a_lost_city_rises_beside_hidden_tiles_on_a_board_of_one_continent() {
         .iter()
         .find_map(|x| x.improvement.filter(|m| m.kind == 1))
         .unwrap();
-    g.tile_mut(center).improvement = Some(engine_fast::state::Improvement {
+    g.tile_mut(center).improvement = Some(Improvement {
         kind: 2,
         owner: 0,
         founder: 0,
@@ -477,14 +482,146 @@ fn a_lost_city_rises_beside_hidden_tiles_on_a_board_of_one_continent() {
     for x in world.tiles.iter() {
         assert_eq!(x.continent, None, "{:?}", x.coordinates);
     }
-    let examine = engine_fast::menu::menu(&world, &t)
+    let examine = menu(&world, &t)
         .unwrap()
         .into_iter()
-        .find(|c| c.action.kind == 14)
+        .find(|c| c.action.kind == EXAMINE_RUINS)
         .expect("ExamineRuins");
-    engine_fast::step::advance(&mut world, &t, &examine.action).unwrap();
+    advance(&mut world, &t, &examine.action).unwrap();
     let risen = world.tiles[center].improvement.unwrap();
     assert_eq!((risen.kind, world.tiles[center].owner), (1, seat));
     // the city's own continent is the world's first
     assert_eq!(world.continents().as_array().unwrap().len(), 1);
+}
+
+/// The view shows no level for a temple, so two games that differ only in an enemy temple's
+/// give the same world.
+#[test]
+fn an_enemy_temples_level_does_not_leak() {
+    let (t, g) = started(vec![9, 2]);
+    let seat = 1;
+    let to = free_tile(&g, seat);
+    let proto = g
+        .tiles
+        .iter()
+        .find_map(|x| x.improvement.filter(|m| m.kind == 1))
+        .unwrap();
+    let with_level = |level: i32| {
+        let mut g = g.clone();
+        let x = g.tile_mut(to);
+        x.owner = 2;
+        x.resource = None;
+        x.improvement = Some(Improvement {
+            kind: t.improvements.id("temple").unwrap() as i32,
+            owner: 2,
+            founder: 2,
+            level,
+            founded: 0,
+            ..proto
+        });
+        g
+    };
+    let (young, old) = (with_level(1), with_level(5));
+    assert_eq!(view_of(&young, &t, seat), view_of(&old, &t, seat));
+    let belief = Belief::new(121, 3);
+    let world = |g: &Game| determinize_game(g, &t, seat, &belief.spec()).unwrap();
+    assert_eq!(world(&young).tiles[to].improvement.unwrap().level, 0);
+    assert!(world(&young) == world(&old), "the worlds differ");
+}
+
+/// A fungus gives its city population as it grows. The view shows no level for it either, and the
+/// city has that population already, so a world's enemy fungi are grown, by Microbes too, and give
+/// nothing at the opponent's next turns.
+#[test]
+fn enemy_fungi_do_not_grow_again() {
+    let (t, mut g) = started(vec![9, 17]);
+    let seat = 1;
+    let to = free_tile(&g, seat);
+    let city = g.player(2).unwrap().start_tile;
+    let proto = g.tiles[g.index(city).unwrap()].improvement.unwrap();
+    let x = g.tile_mut(to);
+    (x.owner, x.ruling_city, x.resource) = (2, city, None);
+    x.improvement = Some(Improvement {
+        kind: t.improvements.id("fungi").unwrap() as i32,
+        level: 0,
+        ..proto
+    });
+    let has_microbes = |k: usize| {
+        let tech = t.techs.get(k);
+        tech.is_some_and(|x| x.ability_unlocks.has("microbes"))
+    };
+    let microbes = (0..64).find(|&k| has_microbes(k)).unwrap();
+    for (known, level) in [(0, 1), (1, 2)] {
+        let mut belief = Belief::new(121, 3);
+        belief.techs[microbes] = known;
+        let mut w = determinize_game(&g, &t, seat, &belief.spec()).unwrap();
+        let grown = |w: &Game| w.tiles[to].improvement.unwrap().level;
+        assert_eq!(grown(&w), level);
+        for _ in 0..4 {
+            let end = menu(&w, &t).unwrap();
+            let end = end.iter().find(|c| c.action.kind == END_TURN).unwrap();
+            advance(&mut w, &t, &end.action).unwrap();
+            assert_eq!(grown(&w), level);
+        }
+    }
+}
+
+/// A peace offer the seat has made waits with the opponent until its turn. The seat knows it, and
+/// the game does not let it offer twice, so its world keeps it; the opponent's other messages are
+/// not the seat's to know.
+#[test]
+fn the_seats_own_peace_offer_is_kept() {
+    let (t, mut g) = started(vec![9, 2]);
+    let seat = 1;
+    let peace_tech = (0..t.techs.len())
+        .find(|&k| {
+            let mut g = g.clone();
+            meet(&mut g);
+            learn(&mut g, seat, k as i32);
+            offers(&g, &t) == 1
+        })
+        .expect("a tech that allows PeaceTreaty");
+    meet(&mut g);
+    learn(&mut g, seat, peace_tech as i32);
+    let belief = Belief::new(121, 3);
+    let world = |g: &Game| determinize_game(g, &t, seat, &belief.spec()).unwrap();
+    assert_eq!(offers(&world(&g), &t), 1, "before the offer");
+
+    let offer = menu(&g, &t)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.action.kind == PEACE_TREATY)
+        .unwrap();
+    advance(&mut g, &t, &offer.action).unwrap();
+    let theirs = |g: &Game| g.player(2).unwrap().messages.to_vec();
+    let made = Message {
+        kind: 1,
+        sender: seat,
+    };
+    assert_eq!(theirs(&g), [made]);
+    let other = g.players.iter_mut().find(|p| p.action.id == 2).unwrap();
+    other.messages.push(Message { sender: 3, ..made });
+    let w = world(&g);
+    assert_eq!(theirs(&w), [made]);
+    assert_eq!((offers(&g, &t), offers(&w, &t)), (0, 0), "after the offer");
+}
+
+fn offers(g: &Game, t: &Tables) -> usize {
+    let rows = menu(g, t).unwrap();
+    rows.iter()
+        .filter(|c| c.action.kind == PEACE_TREATY)
+        .count()
+}
+
+fn meet(g: &mut Game) {
+    for (me, other) in [(1, 2), (2, 1)] {
+        let p = g.players.iter_mut().find(|p| p.action.id == me).unwrap();
+        p.known_players.push(other);
+    }
+}
+
+fn learn(g: &mut Game, seat: i32, tech: i32) {
+    let p = g.players.iter_mut().find(|p| p.action.id == seat).unwrap();
+    p.available_tech.push(tech);
+    p.unlocked_tech_cache = Some(p.available_tech);
 }

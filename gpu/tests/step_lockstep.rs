@@ -13,7 +13,7 @@
 //! verification.
 
 use engine_fast::reset::{self, Config};
-use engine_fast::state::Game;
+use engine_fast::state::{Game, Relation, COOL_DOWN, NEUTRAL, PEACE};
 use engine_fast::tables::Tables;
 use engine_fast::{menu, step};
 use engine_fast_gpu::step::{coverage, coverage_reset, twin_advance, COMMANDS};
@@ -25,6 +25,9 @@ const CATALOG: &str = include_str!("../../rules/rules-124.json");
 const END_TURN: i32 = 15;
 const RESIGN: i32 = 35;
 const CAPTURE: i32 = 7;
+/// tile effects, either of which makes a wetland
+const FLOODED: i32 = 1;
+const ALGAE: i32 = 4;
 const GAMES: [(i32, usize, i32); 8] = [
     (11, 2, 41),
     (11, 4, 42),
@@ -655,6 +658,225 @@ fn long_games_on_the_largest_boards() {
         0,
         "two search scratches held at once"
     );
+}
+
+/// Every tile a road of the first seat's: the search for the cities its capital reaches queues each
+/// tile many times over, more than the kernel's queue holds, before it has taken out the game's
+/// limit of entries.
+#[test]
+fn a_dense_road_network_connects_as_in_the_engine() {
+    let _host = HOST.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Tables::compile(CATALOG).unwrap();
+    let flat = tables::DeviceTables::new(&t).unwrap();
+    let mut tally = Tally::default();
+    for size in [11, 16, 20, 30] {
+        let config = Config {
+            rules: 124,
+            seed: 71,
+            size,
+            map: 1,
+            mode: 4,
+            tribes: vec![7; 2],
+            action_limit: 10_000,
+        };
+        let mut g = reset::reset(&config, CATALOG, &t).unwrap();
+        for i in 0..g.tiles.len() {
+            let x = g.tile_mut(i);
+            x.explorers.clear();
+            x.explorers.push(1);
+            if x.improvement.is_none() {
+                (x.terrain, x.altitude, x.resource) = (3, 1, None);
+                (x.owner, x.has_road) = (1, true);
+            }
+        }
+        g.needs_routes = true;
+        let end = menu::menu(&g, &t).unwrap();
+        let end = end.iter().find(|c| c.action.kind == END_TURN).unwrap();
+        let at = format!("side {size}");
+        assert!(compare(&t, &flat, &mut g, &end.action.clone(), &at, &mut tally));
+    }
+    assert_eq!(tally.compared.values().sum::<usize>(), 4, "{:?}", tally.not_ported);
+}
+
+/// Random boards crowded with what routes read, each with an End Turn that rebuilds the routes
+/// and the city connections: roads, cities, ports, outposts, bridges, atolls and mycelium on
+/// mixed terrain, some of it flooded or under algae, tiles of every seat, unexplored tiles, and seats at peace, at war, cooling
+/// down or without a record of each other (the record a search inserts is part of the state).
+/// The boards are not ones a game would reach.
+fn route_boards(t: &Tables, per_side: i32) -> Vec<(Game, Action, String)> {
+    const SIDES: [i32; 5] = [11, 14, 16, 20, 30];
+    const MOVEMENT: [i32; 6] = [10, 13, 20, 25, 27, 46];
+    let mut boards = Vec::new();
+    for (size, k) in SIDES.into_iter().flat_map(|s| (0..per_side).map(move |k| (s, k))) {
+        let seats = 2 + (k % 3) as usize;
+        let config = Config {
+            rules: 124,
+            seed: 500 + k,
+            size,
+            map: 1,
+            mode: 4,
+            tribes: vec![7; seats],
+            action_limit: 10_000,
+        };
+        let mut g = reset::reset(&config, CATALOG, t).unwrap();
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (size as u64) << 32 ^ k as u64;
+        let mut draw = |n: usize| {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as usize % n
+        };
+        // how much of the board is water, roads and buildings differs from board to board
+        let (wet, roads, built) = (draw(10), draw(10), 1 + draw(4));
+        let strangers = draw(3) == 0;
+        let city = g.tiles.iter().find_map(|x| x.improvement.filter(|m| m.kind == 1));
+        let city = city.unwrap();
+        for i in 0..g.tiles.len() {
+            let water = draw(10) < wet;
+            let terrain = if water { [1, 1, 2][draw(3)] } else { [3, 3, 3, 4, 5, 6][draw(6)] };
+            let owner = [0, 1, 1, 1, 2, 1 + draw(seats) as i32][draw(6)];
+            let kind = match terrain {
+                1 => [8, 8, 48, 51][draw(4)],
+                2 => 51,
+                6 => 33,
+                4 => 1,
+                _ => [1, 1, 39][draw(3)],
+            };
+            let build = owner != 0 && draw(10) < built;
+            let network = draw(seats + 1) as i32;
+            let road = !water && draw(10) < roads;
+            let effect = [None, None, None, Some(FLOODED), Some(ALGAE)][draw(5)];
+            let explored: Vec<i32> = (1..=seats as i32).filter(|_| draw(12) != 0).collect();
+            let x = g.tile_mut(i);
+            if x.improvement.is_some() || x.unit.is_some() {
+                continue;
+            }
+            x.explorers.clear();
+            for p in explored {
+                x.explorers.push(p);
+            }
+            (x.terrain, x.altitude, x.resource) = (terrain, if water { -1 } else { 1 }, None);
+            (x.owner, x.has_road) = (owner, road);
+            x.effects.clear();
+            if let Some(e) = effect {
+                x.effects.push(e);
+            }
+            if build {
+                let mut m = city;
+                (m.kind, m.owner, m.founder) = (kind, owner, owner);
+                m.connected_to_capital_of_player = network;
+                x.improvement = Some(m);
+            }
+        }
+        for a in 0..g.players.len() {
+            let id = g.players[a].action.id;
+            if !(1..=seats as i32).contains(&id) {
+                continue;
+            }
+            let player = &mut g.players[a];
+            for tech in MOVEMENT {
+                if draw(3) != 0 && !player.available_tech.contains(&tech) {
+                    player.available_tech.push(tech);
+                }
+            }
+            player.unlocked_tech_cache = Some(player.available_tech);
+            player.relations.clear();
+            for other in (1..=seats as i32).filter(|&o| o != id) {
+                if strangers && draw(2) == 0 {
+                    continue;
+                }
+                let state = [NEUTRAL, PEACE, PEACE, COOL_DOWN][draw(4)];
+                player.relations.push((other, Relation { state, ..Relation::DEFAULT }));
+            }
+        }
+        g.needs_routes = true;
+        let end = menu::menu(&g, t).unwrap();
+        let end = end.iter().find(|c| c.action.kind == END_TURN).unwrap();
+        boards.push((g, end.action.clone(), format!("side {size}, board {k}")));
+    }
+    boards
+}
+
+#[test]
+fn crowded_routes_equal_the_engines() {
+    let _host = HOST.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Tables::compile(CATALOG).unwrap();
+    let flat = tables::DeviceTables::new(&t).unwrap();
+    let mut tally = Tally::default();
+    let (mut routed, mut met, mut count) = (0, 0, 0);
+    let mut stops: BTreeMap<String, usize> = BTreeMap::new();
+    // records of the seats that neither end nor start a turn here, toward others such: only a
+    // search adds one
+    let records = |g: &Game| {
+        let others = g.players.iter().filter(|p| ![1, 2, 255].contains(&p.action.id));
+        others.flat_map(|p| p.relations.iter()).filter(|r| r.0 > 2).count()
+    };
+    for (mut g, end, at) in route_boards(&t, 60) {
+        let before = records(&g);
+        if let Err(e) = step::advance(&mut g.clone(), &t, &end) {
+            *stops.entry(e).or_default() += 1;
+        }
+        compare(&t, &flat, &mut g, &end, &at, &mut tally);
+        routed += usize::from(g.tiles.iter().filter(|x| x.has_route).count() >= 10);
+        met += usize::from(records(&g) > before);
+        count += 1;
+    }
+    let compared = tally.compared.values().sum::<usize>();
+    println!("{compared} of {count} boards ran, {routed} with ten or more route tiles, {met} with a new record; stops {stops:?}");
+    assert_eq!(tally.not_ported.len(), 0);
+    assert!(compared * 10 > count * 9 && routed * 2 > count && met > 0);
+    for (name, runs) in action_names().iter().zip(tally.actions) {
+        let wanted = ["CONNECT", "DISCONNECT", "CHANGE"].contains(&name.as_str());
+        assert!(!wanted || runs > 0, "no board runs {name}");
+    }
+}
+
+/// The boards of `route_boards` on the GPU, where a warp shares the route and connection
+/// searches, against the host build, byte for byte.
+#[cfg(feature = "cuda")]
+#[test]
+fn crowded_routes_equal_the_host_build_on_the_gpu() {
+    use engine_fast_gpu::step::device_advance;
+    let _host = HOST.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Tables::compile(CATALOG).unwrap();
+    let flat = tables::DeviceTables::new(&t).unwrap();
+    let boards = route_boards(&t, 400);
+    let mut ran = 0;
+    for chunk in boards.chunks(500) {
+        let (tiles, units) = device::default_caps(device::MAX_TILES);
+        let before: Vec<_> = chunk
+            .iter()
+            .map(|(g, ..)| device::to_device_with(g, tiles, units).unwrap())
+            .collect();
+        let actions: Vec<Action> = chunk.iter().map(|(_, a, _)| a.clone()).collect();
+        let mut on_gpu = before.clone();
+        let results = device_advance(&mut on_gpu, &flat, &actions).unwrap();
+        for (k, (_, _, at)) in chunk.iter().enumerate() {
+            let mut host = before[k].clone();
+            let (r, elapsed) = results[k];
+            match twin_advance(&mut host, &flat, &actions[k]) {
+                Ok(e) => {
+                    assert_eq!((r.code, elapsed), (0, i32::from(e)), "{at}");
+                    ran += 1;
+                }
+                Err(stop) => assert_eq!((r.code, r.arg), (stop.code, stop.arg), "{at}"),
+            }
+            assert!(on_gpu[k].bytes() == host.bytes(), "{at}: the block differs on the GPU");
+        }
+    }
+    println!("{ran} of {} boards ran on the GPU", boards.len());
+    assert!(ran * 10 > boards.len() * 9);
+}
+
+/// A Cymanti game whose decision 357 stacks 150 actions, more than the 128 the block once held.
+#[test]
+fn a_deep_action_stack_runs_as_in_the_engine() {
+    let _host = HOST.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Tables::compile(CATALOG).unwrap();
+    let flat = tables::DeviceTables::new(&t).unwrap();
+    let mut tally = Tally::default();
+    lockstep(&t, &flat, 11, vec![17, 17], 1166, 360, &mut tally);
+    assert_eq!(tally.compared.values().sum::<usize>(), 360);
 }
 
 /// Main's Move admission: a Move by a unit that has moved, and

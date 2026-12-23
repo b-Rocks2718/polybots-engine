@@ -82,8 +82,9 @@ __device__ __noinline__ int ef_connected_warp(const EfGame *g, const EfTables *t
         owner[i] = tiles[i].owner_n;
         first[i] = EF_UNQUEUED;
     }
-    if (__any_sync(EF_LANES, bad)) return 0;
-    __syncwarp();
+    bad = __any_sync(EF_LANES, bad);
+    __syncwarp();   /* before lane 0 searches alone in the same arrays: a vote orders no memory */
+    if (bad) return 0;
     for (int32_t i = lane; i < n; i += 32) {
         uint8_t len = 0;
         if (part[i]) {
@@ -412,7 +413,9 @@ __device__ __noinline__ EfResult ef_player_routes_warp(EfGame *g, const EfTables
         nr += __popc(routers);
         nc += __popc(cities);
     }
-    if (__any_sync(EF_LANES, stop)) { *alone = 1; return ef_ok(); }
+    stop = __any_sync(EF_LANES, stop);
+    __syncwarp();   /* before lane 0 works alone in the same arrays: a vote orders no memory */
+    if (stop) { *alone = 1; return ef_ok(); }
     if (nr == 0) return ef_ok();
     int can_embark = 0;
     if (lane == 0) {
@@ -443,7 +446,9 @@ __device__ __noinline__ EfResult ef_player_routes_warp(EfGame *g, const EfTables
         ef_gather_word(&b.land, (f & 16u) != 0u, word, lane);
         ef_gather_word(&b.cheap, cheap != 0u, word, lane);
     }
-    if (__any_sync(EF_LANES, stop)) { *alone = 1; return ef_ok(); }
+    stop = __any_sync(EF_LANES, stop);
+    __syncwarp();   /* before lane 0 works alone in the same arrays: a vote orders no memory */
+    if (stop) { *alone = 1; return ef_ok(); }
     for (int d = 16; d; d >>= 1) present |= __shfl_xor_sync(EF_LANES, present, d);
     __syncwarp();
     int own_refused = ef_route_own_city_refused(w, p);

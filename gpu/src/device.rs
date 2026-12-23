@@ -38,8 +38,8 @@ extern "C" {
         which: *const i32,
     ) -> i32;
     fn ef_cuda_on_device(ptr: u64) -> i32;
-    fn ef_cuda_step_device(device: *mut c_void, actions: u64, threads: i32, word: *mut u32) -> i32;
-    fn ef_cuda_step_launch(device: *mut c_void, actions: u64, threads: i32) -> i32;
+    fn ef_cuda_step_device(device: *mut c_void, actions: u64, word: *mut u32) -> i32;
+    fn ef_cuda_step_launch(device: *mut c_void, actions: u64) -> i32;
     fn ef_cuda_step_wait(device: *mut c_void, word: *mut u32) -> i32;
     fn ef_cuda_random_actions(device: *mut c_void, seed: u64, actions: u64, threads: i32) -> i32;
     fn ef_cuda_load(rows: i32, repeats: i32) -> i32;
@@ -74,10 +74,10 @@ extern "C" {
     fn ef_cuda_read_other_views(device: *mut c_void, views: *mut EfView) -> i32;
     fn ef_cuda_memory(free: *mut u64, total: *mut u64) -> i32;
     fn ef_cuda_set_moves(device: *mut c_void, moves: *const EfMove) -> i32;
-    fn ef_cuda_run_advance(device: *mut c_void, threads: i32) -> i32;
+    fn ef_cuda_run_advance(device: *mut c_void) -> i32;
     fn ef_cuda_read_results(device: *mut c_void, results: *mut KernelResult) -> i32;
     fn ef_cuda_download(device: *mut c_void, slot: i32, game: *mut EfGame) -> i32;
-    fn ef_cuda_run_slots(device: *mut c_void, index: *const i32, threads: i32) -> i32;
+    fn ef_cuda_run_slots(device: *mut c_void, index: *const i32) -> i32;
     fn ef_cuda_read_slots(
         device: *mut c_void,
         status: *mut i32,
@@ -571,9 +571,9 @@ impl DeviceBatch {
 
     /// One decision in every slot whose last check passed, waiting for the kernel; the blocks
     /// stay on the device.
-    pub fn run_advance(&mut self, threads_per_block: usize) -> Result<(), String> {
+    pub fn run_advance(&mut self) -> Result<(), String> {
         // SAFETY: a live handle.
-        check(unsafe { ef_cuda_run_advance(self.handle, threads_per_block as i32) })
+        check(unsafe { ef_cuda_run_advance(self.handle) })
     }
 
     /// The kernel's result per slot from the last `run_advance`.
@@ -595,12 +595,12 @@ impl DeviceBatch {
 }
 
 impl DeviceBatch {
-    /// Run every slot by its entry of `index` (`kernel/device.cu` k_slots: -2 refresh after an
+    /// Run every slot by its entry of `index` (`kernel/device.cu` k_slots_advance: -2 refresh after an
     /// upload, -1 leave, k take row k) and wait.
-    pub fn run_slots(&mut self, index: &[i32], threads_per_block: usize) -> Result<(), String> {
+    pub fn run_slots(&mut self, index: &[i32]) -> Result<(), String> {
         assert_eq!(index.len(), self.games);
         // SAFETY: a live handle and one entry per slot.
-        check(unsafe { ef_cuda_run_slots(self.handle, index.as_ptr(), threads_per_block as i32) })
+        check(unsafe { ef_cuda_run_slots(self.handle, index.as_ptr()) })
     }
 
     pub fn read_slots(&mut self) -> Result<SlotResults, String> {
@@ -664,38 +664,21 @@ impl DeviceBatch {
     /// One decision per slot from `actions`, one i32 per slot in GPU memory (-1 skips), and
     /// the status word: slots not playing afterwards, slots that stopped in this call. Refused
     /// unless `actions` is device memory of at least `bytes` bytes holding one i32 per slot.
-    pub fn step_device(
-        &mut self,
-        actions: u64,
-        bytes: u64,
-        threads_per_block: usize,
-    ) -> Result<[u32; 2], String> {
+    pub fn step_device(&mut self, actions: u64, bytes: u64) -> Result<[u32; 2], String> {
         self.check_actions(actions, bytes)?;
         let mut word = [0u32; 2];
         // SAFETY: a live handle, actions checked above, two words written.
-        check(unsafe {
-            ef_cuda_step_device(
-                self.handle,
-                actions,
-                threads_per_block as i32,
-                word.as_mut_ptr(),
-            )
-        })?;
+        check(unsafe { ef_cuda_step_device(self.handle, actions, word.as_mut_ptr()) })?;
         Ok(word)
     }
 
     /// `step_device` without its waits: the step goes on the batch's stream after the batch's
     /// earlier work, and `step_wait` returns the word. `actions` must be complete when the step
     /// runs: written by `random_actions`, on the default stream, or waited for. One at a time.
-    pub fn step_launch(
-        &mut self,
-        actions: u64,
-        bytes: u64,
-        threads_per_block: usize,
-    ) -> Result<(), String> {
+    pub fn step_launch(&mut self, actions: u64, bytes: u64) -> Result<(), String> {
         self.check_actions(actions, bytes)?;
         // SAFETY: a live handle and actions checked above.
-        check(unsafe { ef_cuda_step_launch(self.handle, actions, threads_per_block as i32) })
+        check(unsafe { ef_cuda_step_launch(self.handle, actions) })
     }
 
     /// Wait for the last `step_launch` and return its status word.

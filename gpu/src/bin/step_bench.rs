@@ -2,7 +2,7 @@
 //! turn (a workload the first ported rules cover completely), against the Rust engine and the
 //! host build on one CPU core on the same positions.
 //!
-//!   step_bench SIZE GAMES CALLS [THREADS_PER_BLOCK]
+//!   step_bench SIZE GAMES CALLS
 //!
 //! The starting positions are 256 different two-seat games after 0 to 120 random decisions,
 //! repeated over the slots. Each kernel call takes one decision in every slot; a slot that
@@ -67,10 +67,9 @@ fn main() -> Result<(), String> {
         .map(|x| x.parse().map_err(|_| "numbers"))
         .collect::<Result<_, _>>()?;
     let (size, games, calls) = match a[..] {
-        [size, games, calls, ..] => (size as i32, games, calls),
-        _ => return Err("usage: step_bench SIZE GAMES CALLS [THREADS_PER_BLOCK]".into()),
+        [size, games, calls] => (size as i32, games, calls),
+        _ => return Err("usage: step_bench SIZE GAMES CALLS".into()),
     };
-    let threads = a.get(3).copied().unwrap_or(32);
     let t = Tables::compile(CATALOG)?;
     let tables = DeviceTables::new(&t)?;
     let states = positions(&t, size, 256)?;
@@ -124,7 +123,7 @@ fn main() -> Result<(), String> {
     let (mut gpu_decisions, mut kernel_s) = (0u64, 0f64);
     for _ in 0..calls {
         let at = Instant::now();
-        batch.run_advance(threads)?;
+        batch.run_advance()?;
         kernel_s += at.elapsed().as_secs_f64();
         for (slot, r) in batch.read_results()?.iter().enumerate() {
             if r.code == 0 && !stopped[slot] {
@@ -147,7 +146,7 @@ fn main() -> Result<(), String> {
         }
     }
     println!(
-        "{{\"size\":{size},\"games\":{games},\"calls\":{calls},\"threads_per_block\":{threads},\"gpu_decisions\":{gpu_decisions},\"kernel_seconds\":{kernel_s:.4},\"gpu_decisions_per_second\":{:.0},\"slots_equal_to_host_build\":{equal},\"rust_one_core_us_per_decision\":{rust_us:.2},\"rust_one_core_decisions_per_second\":{:.0},\"host_build_one_core_us_per_decision\":{twin_us:.2},\"rust_decisions\":{rust_decisions},\"host_build_decisions\":{twin_decisions}}}",
+        "{{\"size\":{size},\"games\":{games},\"calls\":{calls},\"gpu_decisions\":{gpu_decisions},\"kernel_seconds\":{kernel_s:.4},\"gpu_decisions_per_second\":{:.0},\"slots_equal_to_host_build\":{equal},\"rust_one_core_us_per_decision\":{rust_us:.2},\"rust_one_core_decisions_per_second\":{:.0},\"host_build_one_core_us_per_decision\":{twin_us:.2},\"rust_decisions\":{rust_decisions},\"host_build_decisions\":{twin_decisions}}}",
         gpu_decisions as f64 / kernel_s,
         1e6 / rust_us,
     );

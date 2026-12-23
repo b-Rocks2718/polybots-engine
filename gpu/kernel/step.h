@@ -969,7 +969,7 @@ EF_FN void ef_submit_start(EfGame *g, int32_t player, const EfCommand *command, 
 }
 
 /* Run the command manager until it is idle or a pending choice stops it; g->actions is the stack (newest last).
- * With `shared` (the device's step, device.cu ef_advance_warp) it also stops at an action that takes a whole warp's
+ * With `shared` (the device's step, advance_warp.h ef_advance_warp) it also stops at an action that takes a whole warp's
  * threads, handed over in *shared with *stop = 1: the caller runs it and calls again. */
 EF_FN EfResult ef_submit_run(EfGame *g, const EfTables *t, EfSubmit *s, EfAction *shared, int *stop) {
     for (;;) {

@@ -9,7 +9,7 @@
 #define EF_NETWORK_TASK EF_TASK_NETWORK
 #define EF_DEQUEUE_CAP 10000u
 #define EF_ROUTE_OPEN_MAX 1024
-#define EF_CONNECTION_QUEUE 16384
+#define EF_CONNECTION_QUEUE ((int32_t)EF_DEQUEUE_CAP) /* ef_replay queues no more than it takes out */
 #define EF_UNREACHED 0xffffu
 #define EF_ROUTE_MAPS 3
 #define EF_ROUTE_FAR 0xff00u        /* EfRouteWork.node: a tile the router does not reach */
@@ -115,7 +115,7 @@ typedef struct {
     /* the predecessor maps of one router (ef_route_map), one per set of terrains */
     uint16_t node[EF_ROUTE_MAPS][EF_MAX_TILES];
     uint32_t node_allowed[EF_ROUTE_MAPS];
-    /* the device's rebuild (device.cu ef_update_routes_warp): a router's destinations, their terrains */
+    /* the device's rebuild (advance_warp.h ef_update_routes_warp): a router's destinations, their terrains */
     uint32_t pair_allowed[2 * EF_MAX_TILES];
     uint16_t pair_dest[2 * EF_MAX_TILES];
 } EfRouteWork;
@@ -345,7 +345,8 @@ static EF_THREAD_LOCAL EfRouteWork ef_tls_route_scratch;
  *    predecessors does: costs being equal, the one nearest to the destination leaves first; of two as near, the one
  *    pushed first (ef_route_before).
  * The map holds per tile its level (cost / 5) and the directions its lowest-cost predecessors step in; a walk back from
- * the destination reads off the search's path. test_routes.c holds both against the searches. */
+ * the destination reads off the search's path. tests/step_lockstep.rs `crowded_routes_*` holds both
+ * against the engine's searches. */
 
 /* the lowest set bit's number */
 EF_FN int ef_low_bit(uint32_t x) {
@@ -751,9 +752,10 @@ EF_FN uint32_t ef_dequeues_at_most(EfConnectWork *w, int32_t tiles) {
 /* routes.rs replay: the game's queue, entry by entry, up to its cap.
  * Fast path for tiles <= 256 keeps visited/waiting/dead in 256-bit register bitsets, skips
  * already-saturated nodes (all neighbors visited), and fast-forwards the frozen tail once
- * size >= EF_DEQUEUE_CAP - (k + 1) (where no further pushes can ever occur). */
+ * size >= EF_DEQUEUE_CAP - (k + 1) (where no further pushes can ever occur).
+ * An entry is added only while the k + 1 taken out and those waiting are fewer than EF_DEQUEUE_CAP,
+ * so the queue ends before its array does and never wraps. */
 EF_FN EfResult ef_replay(EfConnectWork *w, int32_t tiles, int32_t start) {
-    const uint32_t qmask = (uint32_t)(EF_CONNECTION_QUEUE - 1);
     if (tiles <= 256) {
         uint64_t vis[4] = { 0, 0, 0, 0 };
         uint64_t wait[4] = { 0, 0, 0, 0 };
@@ -765,7 +767,7 @@ EF_FN EfResult ef_replay(EfConnectWork *w, int32_t tiles, int32_t start) {
         for (uint32_t k = 0; k < EF_DEQUEUE_CAP; k++) {
             if (size == 0u) break;
             int32_t i = (int32_t)w->queue[head];
-            head = (head + 1u) & qmask;
+            head += 1u;
             size -= 1u;
             uint64_t ibit = 1ull << (i & 63);
             if ((vis[i >> 6] & ibit) == 0ull) {
@@ -777,7 +779,7 @@ EF_FN EfResult ef_replay(EfConnectWork *w, int32_t tiles, int32_t start) {
                 if (size >= rem) {
                     /* Queue tail is frozen: no future pop can push anything; mark remaining entries visited. */
                     for (uint32_t j = 0; j < size; j++) {
-                        int32_t u = (int32_t)w->queue[(head + j) & qmask];
+                        int32_t u = (int32_t)w->queue[head + j];
                         vis[u >> 6] |= 1ull << (u & 63);
                     }
                     break;
@@ -789,9 +791,8 @@ EF_FN EfResult ef_replay(EfConnectWork *w, int32_t tiles, int32_t start) {
                     uint64_t nbit = 1ull << (n & 63);
                     if ((vis[n >> 6] & nbit) == 0ull) {
                         if (size >= rem) { hit_cap = 1; break; }
-                        if (size >= EF_CONNECTION_QUEUE) return ef_err(EF_ERR_CONNECTION_QUEUE_FULL, 0);
                         w->queue[tail] = (uint16_t)n;
-                        tail = (tail + 1u) & qmask;
+                        tail += 1u;
                         size += 1u;
                         pushed = 1;
                         if ((wait[n >> 6] & nbit) == 0ull) {
@@ -815,20 +816,22 @@ EF_FN EfResult ef_replay(EfConnectWork *w, int32_t tiles, int32_t start) {
     for (uint32_t k = 0; k < EF_DEQUEUE_CAP; k++) {
         if (size == 0u) break;
         int32_t i = (int32_t)w->queue[head];
-        head = (head + 1u) & qmask;
+        head += 1u;
         size -= 1u;
         if (!w->visited[i]) { w->visited[i] = 1; unvisited_waiting -= 1; }
         uint32_t rem = EF_DEQUEUE_CAP - (k + 1u);
         if (size >= rem) {
-            for (uint32_t j = 0; j < size; j++) w->visited[w->queue[(head + j) & qmask]] = 1;
+            for (uint32_t j = 0; j < size; j++) w->visited[w->queue[head + j]] = 1;
             break;
         }
         for (int q = 0; q < w->lens[i]; q++) {
             int32_t n = w->lists[i][q];
             if (!w->visited[n]) {
+                /* k + 1 entries are out and at most EF_DEQUEUE_CAP come out, so an entry behind
+                 * the rest of them is never visited: leave it out, or a dense road network fills
+                 * the queue, which the engine's grows for */
                 if (size >= rem) break;
-                if (size >= EF_CONNECTION_QUEUE) return ef_err(EF_ERR_CONNECTION_QUEUE_FULL, 0);
-                w->queue[tail] = (uint16_t)n; tail = (tail + 1u) & qmask; size += 1u;
+                w->queue[tail] = (uint16_t)n; tail += 1u; size += 1u;
                 if (!w->waiting[n]) { w->waiting[n] = 1; unvisited_waiting += 1; }
             }
         }

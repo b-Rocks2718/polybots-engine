@@ -362,7 +362,7 @@ pub(crate) fn sync_index(slots: &[Slot]) -> Vec<i32> {
         .collect()
 }
 
-/// Update one host `Slot` mirror for a newly built reset game and return the `k_slots` command
+/// Update one host `Slot` mirror for a newly built reset game and return the `k_slots_advance` command
 /// code (`-2` refresh uploaded block, `-3` refused on host, `-4` failed on host).
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // used by batch (feature cuda) and host tests
 pub(crate) fn apply_place_outcome(

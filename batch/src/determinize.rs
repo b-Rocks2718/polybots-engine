@@ -18,8 +18,8 @@ use std::sync::Arc;
 use engine_fast::inline::{Counts, Inline};
 use engine_fast::mapgen::candidate::cleared_tile;
 use engine_fast::state::{
-    Fixed, Game, Improvement, Memory, Player, PlayerAction, PlayerSide, Relation, Seeds, Side,
-    Task, TaskFlags, TaskKind, Tile, Trigger, Unit, Xy, COOL_DOWN, PEACE,
+    Fixed, Game, Improvement, Memory, Message, Player, PlayerAction, PlayerSide, Relation, Seeds,
+    Side, Task, TaskFlags, TaskKind, Tile, Trigger, Unit, Xy, COOL_DOWN, PEACE,
 };
 use engine_fast::tables::{ImprovementData, Tables};
 use engine_fast::view::{self, View, TILE_PLANES};
@@ -80,6 +80,7 @@ const ALGAE: i32 = 4; // tile effect id for Algae
 
 const CITY_LEVEL_UP: i64 = 1;
 const PEACE_REQUEST: i64 = 2;
+const PEACE_REQUEST_MESSAGE: i64 = 1;
 
 const NATURE: i32 = 255;
 const DEFAULT_TRIBE: i32 = 7; // Imperius
@@ -167,6 +168,9 @@ pub struct PublicViewSpec<'a> {
     pub pending_kind: Option<i32>,
     pub pending_tile: Option<i32>,
     pub pending_opponent: Option<i32>,
+    /// Opponents the viewer has offered peace to and who have not had a turn since. The caller
+    /// keeps track of its offers: a PeaceTreaty missing from the legal moves can have other causes.
+    pub peace_offers: &'a [i32],
 }
 
 /// Belief-sampled hidden world arrays for `build_game_from_view` (2–4 players, naval & invisible
@@ -442,7 +446,7 @@ fn blank_tile(c: Xy, terrain: i32) -> Tile {
         unit: None,
         has_road: false,
         has_route: false,
-        // none: an index into the board's recorded continents may name one that is not there
+        // the world records no continents, so a tile must not name one
         continent: None,
         had_route: false,
         last_population_check: 0,
@@ -898,6 +902,42 @@ fn reconcile_improvement_levels_and_borders(
     }
 }
 
+/// Give the fungi of every owner but `keep` the level they stop at. Growing gives the ruling city
+/// population, which a city's own numbers already count, and the view does not show the level: a
+/// fungus that starts at 0 would give it again.
+fn settle_fungi(g: &mut Game, tables: &Tables, keep: Option<i32>) {
+    let turn = g.current_turn;
+    for i in 0..g.tiles.len() {
+        let owner = g.tiles[i].owner;
+        let Some(d) = g.tiles[i]
+            .improvement
+            .and_then(|m| tables.improvements.get(m.kind as usize))
+        else {
+            continue;
+        };
+        if Some(owner) == keep
+            || !d.improvement_abilities.has("patina")
+            || d.growth_rewards.iter().all(|r| r.population == 0)
+        {
+            continue;
+        }
+        // one level more with Microbes, as in economy.rs `level_for`
+        let microbes = g.player(owner).is_some_and(|p| {
+            p.available_tech.iter().any(|&k| {
+                tables
+                    .techs
+                    .get(k as usize)
+                    .is_some_and(|x| x.ability_unlocks.has("microbes"))
+            })
+        });
+        let level = d.max_level.unwrap_or(0) + i32::from(microbes);
+        if let Some(m) = g.tile_mut(i).improvement.as_mut() {
+            m.level = level;
+            m.founded = turn - level * d.growth_rate.unwrap_or(0);
+        }
+    }
+}
+
 /// Build a valid `Arc<Fixed>` (without touching private `Fixed::rest`) by importing a synthetic
 /// checkpoint of a cleared `width` x `height` board. It states the world's own board, and in its
 /// `config` the board's side and the tribes (one per seat, by seat): a world's exported state
@@ -1278,8 +1318,7 @@ pub fn determinize_game(
                 passenger: pass,
             });
         } else {
-            // Strip an invisible unit unless the seat is at peace with that unit's own owner
-            // (exact view.rs visibility rule; the owner need not be the opponent)
+            // as view.rs shows it: at peace with the unit's own owner, who need not be the opponent
             let at_peace = u.owner != 0
                 && seat_player
                     .relation(u.owner)
@@ -1322,8 +1361,7 @@ pub fn determinize_game(
             if explored[i] {
                 let tile = &mut tiles[i];
                 tile.unit = None;
-                // the world records no continents (`build_fixed`): an index into the real board's
-                // would refuse the game when a lost city rises beside the tile
+                // an index into the real board's continents, which the world does not record
                 tile.continent = None;
                 tile.explorers.clear();
                 let _ = tile.explorers.try_push(seat);
@@ -1380,15 +1418,16 @@ pub fn determinize_game(
                             }
                         } else {
                             m.founder = tile.owner;
-                            m.founded = if tables
+                            // the view shows no temple level: one that starts now, as
+                            // `make_other_improvement` builds it (`settle_fungi` does the fungi)
+                            let patina = tables
                                 .improvements
                                 .get(m.kind as usize)
-                                .is_some_and(|d| d.improvement_abilities.has("patina"))
-                            {
-                                current_turn
-                            } else {
-                                0
-                            };
+                                .is_some_and(|d| d.improvement_abilities.has("patina"));
+                            m.founded = if patina { current_turn } else { 0 };
+                            if patina {
+                                m.level = 0;
+                            }
                             m.xp = 0;
                             m.named = false;
                             m.effects.clear();
@@ -1796,7 +1835,8 @@ pub fn determinize_game(
         p.kills = 0;
         p.casualties = 0;
         p.built_unique_improvements.clear();
-        p.messages.clear();
+        // the seat knows what it sent, and the menu does not let it offer peace twice
+        p.messages.retain(|m| m.sender == seat);
         p.block_train_units = false;
         p.wiped_at_command = if opp_eliminated || opp_city_count == 0 {
             0
@@ -1815,6 +1855,7 @@ pub fn determinize_game(
         }
     }
 
+    settle_fungi(&mut g, tables, Some(seat));
     g.tiles.forget_kept();
     Ok(g)
 }
@@ -2081,6 +2122,15 @@ pub fn build_game_from_view_with_limit(
             .collect::<Vec<_>>(),
         action_limit as u64,
     )?;
+    if let Some(&to) = pub_view
+        .peace_offers
+        .iter()
+        .find(|&&to| met_of(to).is_none() || at_peace_with(to))
+    {
+        return Err(format!(
+            "peace offer to seat {to}, which is not a met opponent out of peace"
+        ));
+    }
 
     let mut seat_player = make_player(seat, own_tribe, tables);
     seat_player.action.currency = own_stars;
@@ -3053,6 +3103,12 @@ pub fn build_game_from_view_with_limit(
                 relation_with_state(m.relation, embassy_ours, current_turn),
             ));
         }
+        if pub_view.peace_offers.contains(&oid) {
+            p.messages.try_push(Message {
+                kind: PEACE_REQUEST_MESSAGE,
+                sender: seat,
+            })?;
+        }
         all_playable.push(p);
     }
 
@@ -3161,6 +3217,7 @@ pub fn build_game_from_view_with_limit(
             players: vec![PlayerSide::default(); player_count],
         }),
     };
+    settle_fungi(&mut g, tables, None);
     g.tiles.forget_kept();
     Ok(g)
 }

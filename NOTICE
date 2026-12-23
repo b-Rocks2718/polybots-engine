@@ -20,3 +20,12 @@ Third-party material in gpu/:
   --fmad=false).
 
 No rule code from that project is in this tree.
+
+From b-Rocks2718/polybots-engine, a fork of this project (Apache-2.0):
+
+- gpu/kernel/routes.h, ef_replay: the limit on what the city search queues (commit c31ac99).
+- gpu/kernel: views, optional outputs and legal lists built by the 32 lanes of a warp (commit
+  576480a), and the route rebuild, connected cities and unit collection by a warp
+  (advance_warp.h, routes.h, step.h; commit 0de9846).
+- batch/src/determinize.rs: worlds name no continent, and an invisible unit shows only at peace
+  with its own owner; the two tests of these in batch/tests/determinize.rs.
