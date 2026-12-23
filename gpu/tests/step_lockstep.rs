@@ -28,7 +28,7 @@ const CAPTURE: i32 = 7;
 /// tile effects, either of which makes a wetland
 const FLOODED: i32 = 1;
 const ALGAE: i32 = 4;
-const GAMES: [(i32, usize, i32); 8] = [
+const GAMES: [(i32, usize, i32); 12] = [
     (11, 2, 41),
     (11, 4, 42),
     (14, 2, 43),
@@ -38,6 +38,11 @@ const GAMES: [(i32, usize, i32); 8] = [
     // larger boards; random play, a smoke test
     (20, 3, 47),
     (30, 4, 48),
+    // five and six seats
+    (11, 5, 49),
+    (11, 6, 50),
+    (16, 6, 51),
+    (30, 6, 52),
 ];
 
 /// The host build's coverage counters are global; tests that step on it take turns.

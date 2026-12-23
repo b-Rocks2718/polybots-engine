@@ -21,11 +21,10 @@
 #define EF_MAX_TILES (EF_MAX_SIDE * EF_MAX_SIDE)
 /* a unit and its passenger on every tile, plus room for the ones a step replaces */
 #define EF_MAX_UNITS (2 * EF_MAX_TILES + 32)
-#define EF_MAX_PLAYERS 5        /* four seats and Nature */
 #define EF_MAX_CONTINENTS 24    /* the most map generation makes at sides 11 to 30 is 8; a lost city adds one */
 #define EF_MAX_TECH 56
 #define EF_MAX_TASKS 10
-#define EF_MAX_TRIGGERS 8
+#define EF_MAX_TRIGGERS 10      /* a peace request from each of five others, and the levels of cities */
 #define EF_NAMING_SEEDS 1024
 /* queued actions, kept between decisions and used as the stack inside a step. Late Cymanti turns
  * go deepest: of 15.2 million random decisions at sides 8 to 30, 3 428 needed more than 128
@@ -60,12 +59,13 @@ typedef struct {
     int16_t unit_n;               /* slot in units, or EF_NONE */
     int16_t continent_n, last_population_check_n, available_population_n;
     uint8_t owner_n, capital_of_n;
-    uint8_t explorers_n[5];
+    uint8_t explorers_n[EF_MAX_PLAYERS];
     int8_t terrain_n, climate_n, altitude_n, explorers_len_n;
     int8_t has_improvement_n, has_resource_n, resource_n;
     int8_t has_road_n, has_route_n, has_continent_n, had_route_n, skin_n;
     int8_t effects_len_n, effects_n[5];
     uint8_t explorers_mask_n; /* the explorers as bits (ef_explorer_bit), kept with explorers_n */
+    int8_t pad[2];
 } EfTile;
 
 /* narrowed: ids stay 32 bits (they grow through a game); slots, health, xp
@@ -147,6 +147,10 @@ typedef struct {
     /* the block's room: tiles, units; the effect
      * lists number unit_cap + 1 */
     int32_t tile_cap, unit_cap;
+    /* the team of each player, in `players` order: its own index where the game has no teams.
+     * Set at the game's start; the winner check alone reads it (turns.h ef_winner) */
+    uint8_t team_id[EF_MAX_PLAYERS];
+    uint8_t team_pad;
     EfTrigger triggers[EF_MAX_TRIGGERS];
     EfAction actions[EF_MAX_ACTIONS];
     EfPlayer players[EF_MAX_PLAYERS];

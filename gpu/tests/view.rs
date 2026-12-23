@@ -1,6 +1,6 @@
 //! The view written by the
 //! kernel sources equals `engine_fast::view::write` at every decision of random games on
-//! boards of 11, 14 and 16 with two to four seats, for the player to move and for every
+//! boards of 11, 14 and 16 with two to six seats, for the player to move and for every
 //! other seat; with the `cuda` feature the GPU writes the same views.
 //!
 //! The other tribes the engine starts games for are played too, and every plane must take a
@@ -20,7 +20,7 @@ use std::mem::size_of;
 const CATALOG: &str = include_str!("../../rules/rules-124.json");
 const END_TURN: i32 = 15;
 const RESIGN: i32 = 35;
-const GAMES: [(i32, usize, i32); 8] = [
+const GAMES: [(i32, usize, i32); 12] = [
     (11, 2, 21),
     (11, 4, 22),
     (14, 2, 23),
@@ -30,6 +30,11 @@ const GAMES: [(i32, usize, i32); 8] = [
     // larger boards; random play, a smoke test
     (20, 3, 27),
     (30, 4, 28),
+    // five and six seats
+    (11, 5, 29),
+    (11, 6, 30),
+    (16, 6, 31),
+    (30, 6, 32),
 ];
 
 /// Play up to `decisions` random decisions and hand every state between decisions to `each`.

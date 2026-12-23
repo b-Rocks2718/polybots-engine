@@ -190,6 +190,9 @@ pub fn of_game(g: &Game) -> Vec<i64> {
     d.put(f.score_limit);
     d.put(f.death_condition);
     d.put(f.action_limit as i64);
+    for &team in &f.teams {
+        d.put(team);
+    }
     d.put(g.current_turn);
     d.put(g.current_player_index);
     d.put(g.current_unit_id);

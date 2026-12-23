@@ -1,6 +1,6 @@
 //! A game survives the trip to the device block and back.
 //!
-//! Random games are played by the Rust engine on boards of 11, 14 and 16 with two to four
+//! Random games are played by the Rust engine on boards of 11, 14 and 16 with two to six
 //! seats. At every decision the state goes `Game` -> block -> `Game` and must equal the
 //! original in the canonical unit numbering; the host build must read the same values
 //! through the block's fields as Rust reads from the game; and with the `cuda` feature the
@@ -59,7 +59,7 @@ fn play(size: i32, seats: usize, seed: i32, decisions: usize, mut each: impl FnM
     each(&g);
 }
 
-const GAMES: [(i32, usize, i32); 8] = [
+const GAMES: [(i32, usize, i32); 12] = [
     (11, 2, 1),
     (11, 4, 2),
     (14, 2, 3),
@@ -69,6 +69,11 @@ const GAMES: [(i32, usize, i32); 8] = [
     // larger boards; random play, a smoke test
     (20, 3, 7),
     (30, 4, 8),
+    // five and six seats
+    (11, 5, 9),
+    (11, 6, 10),
+    (16, 6, 11),
+    (30, 6, 12),
 ];
 
 /// What the host build's probe reads through the block's fields, read from the game instead.
@@ -127,6 +132,8 @@ fn the_rust_mirror_has_the_c_layout() {
         offset_of!(EfAction, p),
         offset_of!(EfAction, list),
         offset_of!(EfGame, actions),
+        offset_of!(EfTile, explorers_mask_n),
+        offset_of!(EfGame, team_id),
     ]
     .iter()
     .map(|&v| v as i64)

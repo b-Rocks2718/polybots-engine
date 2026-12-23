@@ -66,6 +66,7 @@ EF_BIG EfResult ef_game_check(const EfGame *g, int32_t tile_cap, int32_t unit_ca
     EF_BAD(g->unit_cap < 1 || g->unit_cap > EF_MAX_UNITS);
     EF_BAD(g->tile_cap != tile_cap || g->unit_cap != unit_cap);
     EF_BAD(g->player_count < 1 || g->player_count > EF_MAX_PLAYERS);
+    for (int p = 0; p < g->player_count; p++) EF_BAD(g->team_id[p] >= EF_MAX_PLAYERS);
     EF_LEN(g->triggers_len, EF_MAX_TRIGGERS);
     EF_BAD(g->naming_count < 0 || g->naming_count > EF_NAMING_SEEDS || g->naming_next < 0 || g->naming_next > g->naming_count);
     EF_BAD(!ef_clists(g)[0].used_n || ef_clists(g)[0].len_n != 0);
@@ -88,7 +89,7 @@ EF_BIG EfResult ef_game_check(const EfGame *g, int32_t tile_cap, int32_t unit_ca
     }
     for (int i = 0; i < g->tile_count; i++) {
         const EfTile *x = &ef_ctiles(g)[i];
-        EF_LEN(x->explorers_len_n, 5);
+        EF_LEN(x->explorers_len_n, EF_MAX_PLAYERS);
         {
             uint8_t mask = 0;
             for (int k = 0; k < x->explorers_len_n; k++) mask = (uint8_t)(mask | ef_explorer_bit(x->explorers_n[k]));

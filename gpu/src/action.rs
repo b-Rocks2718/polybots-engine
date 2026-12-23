@@ -3,7 +3,7 @@
 //! `to_device` and `from_device` must agree with that list and with each other (the round
 //! trip in `tests/state_roundtrip.rs` checks the second, the step lockstep the first).
 
-use crate::state::{EfTrigger, EfXy};
+use crate::state::{EfTrigger, EfXy, MAX_PLAYERS};
 use engine_fast::action::{
     Action, City, CityConnection, Combat, Diplomacy, Economy, MoveEffect, Payload, TurnEffect,
 };
@@ -17,7 +17,7 @@ pub const RESIGN_TRIGGERS: usize = 4;
 pub union EfList {
     pub path: [EfXy; PATH_TILES],
     pub triggers: [EfTrigger; RESIGN_TRIGGERS],
-    pub players: [i32; 5],
+    pub players: [i32; MAX_PLAYERS],
 }
 
 #[repr(C)]
@@ -622,12 +622,12 @@ pub fn to_device(a: &Action) -> Result<EfAction, String> {
         Action::UpdateRoutes { player } => n(UPDATE_ROUTES, *player),
         Action::UpdateCityConnections { actor, players } => {
             let ids: Vec<i32> = players.iter().copied().collect();
-            if ids.len() > 5 {
+            if ids.len() > MAX_PLAYERS {
                 return Err(
                     "more players in a connection update than the device action holds".into(),
                 );
             }
-            let mut list = [0i32; 5];
+            let mut list = [0i32; MAX_PLAYERS];
             list[..ids.len()].copy_from_slice(&ids);
             let mut r = n(UPDATE_CITY_CONNECTIONS, *actor);
             r.list.players = list;

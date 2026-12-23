@@ -57,11 +57,11 @@ __global__ void k_menu_init(EfMenu *menus, EfCaps caps, int count) {
 }
 
 /* The arrays a batch exports in device memory besides its views' planes and its lists' rows
- *: per slot the viewer, turn and stars; four player rows
- * of seat, tribe, relation and score; the viewer's technologies. -1 where unused, and in every
+ *: per slot the viewer, turn and stars; a player row per
+ * seat the batch has room for (EfOut seats: ef_cuda_create) of seat, tribe, relation and score;
+ * the viewer's technologies. -1 where unused, and in every
  * row of a slot that is not playing, as the Python package's views. */
 #define EF_OUT_SCALARS 3
-#define EF_OUT_PLAYERS 4
 #define EF_OUT_PLAYER_FIELDS 4
 /* the optional outputs a batch is made with: each is
  * computed and allocated only when asked for */
@@ -76,8 +76,8 @@ __global__ void k_menu_init(EfMenu *menus, EfCaps caps, int count) {
                      | (EF_WANT_PLANE(EF_PLANES) - EF_WANT_PLANE(0)))
 /* where the outputs from the game go (kernel/outputs.h), NULL for one not asked for: per plane
  * `cells` int16 per slot, the income one int32 per slot, the city score `cells` int32 per slot,
- * the progression EF_PROGRESSION_LEN int32 per slot, the scoreboard EF_SCOREBOARD_LEN int64 per
- * slot. Kept in device memory behind one pointer: EfOut, passed by value to every slot kernel,
+ * the progression EF_PROGRESSION_LEN(seats) int32 per slot, the scoreboard EF_SCOREBOARD_LEN(seats)
+ * int64 per slot. Kept in device memory behind one pointer: EfOut, passed by value to every slot kernel,
  * stays the size it had before these outputs (a larger EfOut made the slot kernel fault on the 3090,
  * CUDA error 700, with nothing asked for). */
 typedef struct EfOptional {
@@ -100,7 +100,8 @@ typedef struct {
     int64_t *other_players;
     int16_t *other_tech;
     size_t view_size;
-    int32_t techs, cells;
+    int16_t techs, seats;   /* the technologies and the player rows exported per slot */
+    int32_t cells;
 } EfOut;
 static_assert(sizeof(EfOut) == 88, "EfOut must stay 88 bytes (keep optional pointers in EfOptional)");
 
@@ -205,7 +206,7 @@ __device__ __noinline__ EfResult ef_menu_previews_warp(const EfGame *g, const Ef
 }
 
 __device__ __noinline__ EfResult ef_slot_outputs_warp(int g, const EfGame *game, const EfTables *tables, const EfView *v,
-                                                      const EfOptional *x, int32_t cells, int lane) {
+                                                      const EfOptional *x, int32_t cells, int32_t seats, int lane) {
     size_t at = (size_t)g * (size_t)cells;
     EfQueryOut q;
     for (int p = 0; p < EF_PLANES; p++) q.planes[p] = x->planes[p] ? x->planes[p] + at : 0;
@@ -263,12 +264,13 @@ __device__ __noinline__ EfResult ef_slot_outputs_warp(int g, const EfGame *game,
         }
     }
     if (x->progression) {
-        if (lane == 0) ef_progression_row(game, v, x->progression + (size_t)g * EF_PROGRESSION_LEN);
+        if (lane == 0) ef_progression_row(game, v, seats, x->progression + (size_t)g * EF_PROGRESSION_LEN(seats));
         __syncwarp();
     }
     if (x->scoreboard) {
         if (lane == 0)
-            r = ef_scoreboard_row(game, game->players[game->current_player_index].id, x->scoreboard + (size_t)g * EF_SCOREBOARD_LEN);
+            r = ef_scoreboard_row(game, game->players[game->current_player_index].id, seats,
+                                  x->scoreboard + (size_t)g * EF_SCOREBOARD_LEN(seats));
         __syncwarp();
         r = ef_bcast_res(r);
     }
@@ -278,9 +280,9 @@ __device__ __noinline__ EfResult ef_slot_outputs_warp(int g, const EfGame *game,
 __device__ __forceinline__ void ef_export_view_warp(int g, EfView *v, int shown, int32_t *scalars, int64_t *players,
                                                     int16_t *tech, EfOut o, int lane) {
     int32_t *sc = scalars + (size_t)g * EF_OUT_SCALARS;
-    int64_t *pl = players + (size_t)g * EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS;
+    int64_t *pl = players + (size_t)g * (size_t)o.seats * EF_OUT_PLAYER_FIELDS;
     int16_t *te = tech + (size_t)g * (size_t)o.techs;
-    for (int k = lane; k < EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS; k += 32) pl[k] = -1;
+    for (int k = lane; k < o.seats * EF_OUT_PLAYER_FIELDS; k += 32) pl[k] = -1;
     for (int k = lane; k < o.techs; k += 32) te[k] = -1;
     __syncwarp();
     if (!shown) {
@@ -296,7 +298,7 @@ __device__ __forceinline__ void ef_export_view_warp(int g, EfView *v, int shown,
         sc[1] = v->turn;
         sc[2] = v->stars;
     }
-    int np = v->players_len < EF_OUT_PLAYERS ? v->players_len : EF_OUT_PLAYERS;
+    int np = v->players_len < o.seats ? v->players_len : o.seats;
     if (lane < np) {
         pl[lane * EF_OUT_PLAYER_FIELDS + 0] = v->players[lane].seat;
         pl[lane * EF_OUT_PLAYER_FIELDS + 1] = v->players[lane].tribe;
@@ -334,9 +336,11 @@ __device__ __noinline__ void ef_slot_epilogue_warp(int g, EfMenu *m, int32_t bef
             for (int k = lane; k < o.cells; k += 32) x->city_score[at + (size_t)k] = -1;
         if (x->income && lane == 0) x->income[g] = -1;
         if (x->progression)
-            for (int k = lane; k < EF_PROGRESSION_LEN; k += 32) x->progression[(size_t)g * EF_PROGRESSION_LEN + (size_t)k] = -1;
+            for (int k = lane; k < EF_PROGRESSION_LEN(o.seats); k += 32)
+                x->progression[(size_t)g * (size_t)EF_PROGRESSION_LEN(o.seats) + (size_t)k] = -1;
         if (x->scoreboard)
-            for (int k = lane; k < EF_SCOREBOARD_LEN; k += 32) x->scoreboard[(size_t)g * EF_SCOREBOARD_LEN + (size_t)k] = -1;
+            for (int k = lane; k < EF_SCOREBOARD_LEN(o.seats); k += 32)
+                x->scoreboard[(size_t)g * (size_t)EF_SCOREBOARD_LEN(o.seats) + (size_t)k] = -1;
     }
     ef_export_view_warp(g, v, playing, o.scalars, o.players, o.tech, o, lane);
     if (o.other_views) {
@@ -860,7 +864,7 @@ k_step_refresh_warp(const EfGame *games, EfCaps caps, int count, const EfTables 
     if (r.code == EF_OK && st == EF_PLAYING && o.previews)
         r = ef_menu_previews_warp(game, tables, m, o.previews + (size_t)g * (size_t)m->cap, lane);
     if (r.code == EF_OK && st == EF_PLAYING && o.optional)
-        r = ef_slot_outputs_warp(g, game, tables, view, o.optional, o.cells, lane);
+        r = ef_slot_outputs_warp(g, game, tables, view, o.optional, o.cells, o.seats, lane);
     if (r.code == EF_OK && st == EF_PLAYING && o.other_views)
         r = ef_other_view_warp(game, tables, (EfView *)((char *)o.other_views + o.view_size * (size_t)g), lane);
     if (r.code != EF_OK) {
@@ -991,6 +995,13 @@ __global__ void k_check(const EfGame *games, EfCaps caps, int first, int count, 
     checks[first + g] = ef_game_check(EF_CAT(games, caps, first + g), caps.tiles, caps.units);
 }
 
+/* status.h ef_team_row of every slot (a block that failed its check has a status that says so) */
+__global__ void k_teams(const EfGame *games, EfCaps caps, int count, const int32_t *status, const int32_t *winners,
+                        EfTeamRow *teams) {
+    int g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g < count) ef_team_row(EF_CAT(games, caps, g), status[g], winners[g], &teams[g]);
+}
+
 __global__ void k_advance(EfGame *games, EfCaps caps, int count, const EfTables *tables, const EfMove *moves, EfResult *results,
                           int32_t *elapsed) {
     const int g = blockIdx.x, lane = threadIdx.y;
@@ -1079,7 +1090,7 @@ int ef_cuda_games_roundtrip(const EfGame *games, int32_t count, int32_t tile_cap
 /* Upload `count` blocks and the tables, write each game's view for its viewer on the device,
  * and download the views and results (code and argument per game); 0, or the CUDA error code. */
 int ef_cuda_views(const EfGame *games, int32_t count, int32_t tile_cap, int32_t unit_cap, const EfTables *tables, const int32_t *viewers, EfView *views,
-                  int32_t *results) {
+                  EfResult *results) {
     if (count <= 0) return 0;
     EfCaps caps = {tile_cap, unit_cap, EF_MAX_ROWS};
     if (!ef_caps_ok(caps)) return (int)cudaErrorInvalidValue;
@@ -1224,6 +1235,7 @@ struct EfDevice {
      * by every call on this batch (ef_copy) */
     EfOut out;
     EfOptional optional;   /* the host's copy of out.optional (all NULL when none was asked for) */
+    EfTeamRow *d_teams;      /* ef_cuda_read_teams' rows, made on its first call */
     int32_t *d_applied;
     int32_t *d_step_state;   /* 2 int32 per slot: [2*g] = before m->len, [2*g+1] = refresh mode */
     uint32_t *d_word;
@@ -1269,7 +1281,7 @@ static cudaError_t ef_regions(EfDevice *d) {
     EfRegions *g = &d->regions;
     memset(g, 0, sizeof *g);
     size_t t = (size_t)(d->out.techs > 0 ? d->out.techs : 1);
-    size_t cells = (size_t)d->out.cells;
+    size_t cells = (size_t)d->out.cells, seats = (size_t)d->out.seats;
 #define EF_REGION(ptr, n)                                                         \
     do {                                                                          \
         if ((ptr) != NULL) {                                                      \
@@ -1291,17 +1303,17 @@ static cudaError_t ef_regions(EfDevice *d) {
     EF_REGION(d->d_counts, sizeof(int32_t));
     EF_REGION(d->d_applied, sizeof(int32_t));
     EF_REGION(d->out.scalars, EF_OUT_SCALARS * sizeof(int32_t));
-    EF_REGION(d->out.players, EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
+    EF_REGION(d->out.players, seats * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
     EF_REGION(d->out.tech, t * sizeof(int16_t));
     EF_REGION(d->out.previews, (size_t)d->caps.rows * sizeof(int16_t[4]));
     for (int p = 0; p < EF_PLANES; p++) EF_REGION(d->optional.planes[p], cells * sizeof(int16_t));
     EF_REGION(d->optional.income, sizeof(int32_t));
     EF_REGION(d->optional.city_score, cells * sizeof(int32_t));
-    EF_REGION(d->optional.progression, EF_PROGRESSION_LEN * sizeof(int32_t));
-    EF_REGION(d->optional.scoreboard, EF_SCOREBOARD_LEN * sizeof(int64_t));
+    EF_REGION(d->optional.progression, EF_PROGRESSION_LEN(seats) * sizeof(int32_t));
+    EF_REGION(d->optional.scoreboard, EF_SCOREBOARD_LEN(seats) * sizeof(int64_t));
     EF_REGION(d->out.other_views, d->view_size);
     EF_REGION(d->out.other_scalars, EF_OUT_SCALARS * sizeof(int32_t));
-    EF_REGION(d->out.other_players, EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
+    EF_REGION(d->out.other_players, seats * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
     EF_REGION(d->out.other_tech, t * sizeof(int16_t));
 #undef EF_REGION
     cudaError_t e = cudaMalloc(&d->d_regions, sizeof(EfRegions));
@@ -1344,6 +1356,7 @@ void ef_cuda_destroy(EfDevice *d) {
     cudaFree(d->out.other_scalars);
     cudaFree(d->out.other_players);
     cudaFree(d->out.other_tech);
+    cudaFree(d->d_teams);
     cudaFree(d->d_applied);
     cudaFree(d->d_step_state);
     cudaFree(d->d_word);
@@ -1356,29 +1369,31 @@ void ef_cuda_destroy(EfDevice *d) {
 }
 
 /* Device memory for `games` slots whose blocks hold `tile_cap` tiles and `unit_cap` units, with
- * room for `techs` technology ids in the exported arrays; NULL with the CUDA error code in
- * *error when it fails. */
-EfDevice *ef_cuda_create(int32_t games, int32_t tile_cap, int32_t unit_cap, int32_t max_rows, int32_t techs, int32_t outputs, int32_t *error) {
+ * room for `techs` technology ids and `seats` players (4 to EF_MAX_PLAYERS - 1) in the exported
+ * arrays; NULL with the CUDA error code in *error when it fails. */
+EfDevice *ef_cuda_create(int32_t games, int32_t tile_cap, int32_t unit_cap, int32_t max_rows, int32_t techs, int32_t outputs, int32_t seats, int32_t *error) {
     EfCaps caps = {tile_cap, unit_cap, max_rows};
-    if (games <= 0 || !ef_caps_ok(caps) || !ef_menu_cap_ok(max_rows) || techs < 0 || techs > 4096 || (outputs & ~EF_WANT_ALL)) {
+    if (games <= 0 || !ef_caps_ok(caps) || !ef_menu_cap_ok(max_rows) || techs < 0 || techs > 4096 || (outputs & ~EF_WANT_ALL)
+        || seats < EF_VIEW_SEATS || seats >= EF_MAX_PLAYERS) {
         *error = (int)cudaErrorInvalidValue;
         return NULL;
     }
     size_t stride = (size_t)ef_block_size(tile_cap, unit_cap);
     EfDevice *d = (EfDevice *)calloc(1, sizeof(EfDevice));
     if (!d) { *error = (int)cudaErrorMemoryAllocation; return NULL; }
-    size_t n = (size_t)games;
+    size_t n = (size_t)games, rows = (size_t)seats;
     d->games = games;
     d->caps = caps;
     d->stride = stride;
     d->view_size = (size_t)ef_view_size(tile_cap);
     d->menu_size = ef_menu_size(max_rows);
-    d->out.techs = techs;
+    d->out.techs = (int16_t)techs;
+    d->out.seats = (int16_t)seats;
     d->out.cells = tile_cap;
     d->out.view_size = d->view_size;
     cudaError_t e = cudaMalloc(&d->d_games, n * stride);
     if (e == cudaSuccess) e = cudaMalloc(&d->out.scalars, n * EF_OUT_SCALARS * sizeof(int32_t));
-    if (e == cudaSuccess) e = cudaMalloc(&d->out.players, n * EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
+    if (e == cudaSuccess) e = cudaMalloc(&d->out.players, n * rows * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
     if (e == cudaSuccess) e = cudaMalloc(&d->out.tech, n * (size_t)(techs > 0 ? techs : 1) * sizeof(int16_t));
     if (e == cudaSuccess) e = cudaMalloc(&d->d_applied, n * sizeof(int32_t));
     if (e == cudaSuccess) e = cudaMalloc(&d->d_step_state, 2 * n * sizeof(int32_t));
@@ -1388,7 +1403,7 @@ EfDevice *ef_cuda_create(int32_t games, int32_t tile_cap, int32_t unit_cap, int3
     if (e == cudaSuccess) e = cudaEventCreateWithFlags(&d->stepped, cudaEventDisableTiming);
     /* all bits set: -1 in every exported integer of a slot not yet run */
     if (e == cudaSuccess) e = cudaMemset(d->out.scalars, 0xFF, n * EF_OUT_SCALARS * sizeof(int32_t));
-    if (e == cudaSuccess) e = cudaMemset(d->out.players, 0xFF, n * EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
+    if (e == cudaSuccess) e = cudaMemset(d->out.players, 0xFF, n * rows * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
     if (e == cudaSuccess) e = cudaMemset(d->out.tech, 0xFF, n * (size_t)(techs > 0 ? techs : 1) * sizeof(int16_t));
     if (e == cudaSuccess) e = cudaMemset(d->d_applied, 0, n * sizeof(int32_t));
     if (e == cudaSuccess && (outputs & EF_WANT_PREVIEWS)) {
@@ -1410,12 +1425,12 @@ EfDevice *ef_cuda_create(int32_t games, int32_t tile_cap, int32_t unit_cap, int3
         if (e == cudaSuccess) e = cudaMemset(d->optional.city_score, 0xFF, n * (size_t)tile_cap * sizeof(int32_t));
     }
     if (e == cudaSuccess && (outputs & EF_WANT_PROGRESSION)) {
-        e = cudaMalloc((void **)&d->optional.progression, n * EF_PROGRESSION_LEN * sizeof(int32_t));
-        if (e == cudaSuccess) e = cudaMemset(d->optional.progression, 0xFF, n * EF_PROGRESSION_LEN * sizeof(int32_t));
+        e = cudaMalloc((void **)&d->optional.progression, n * EF_PROGRESSION_LEN(rows) * sizeof(int32_t));
+        if (e == cudaSuccess) e = cudaMemset(d->optional.progression, 0xFF, n * EF_PROGRESSION_LEN(rows) * sizeof(int32_t));
     }
     if (e == cudaSuccess && (outputs & EF_WANT_SCOREBOARD)) {
-        e = cudaMalloc((void **)&d->optional.scoreboard, n * EF_SCOREBOARD_LEN * sizeof(int64_t));
-        if (e == cudaSuccess) e = cudaMemset(d->optional.scoreboard, 0xFF, n * EF_SCOREBOARD_LEN * sizeof(int64_t));
+        e = cudaMalloc((void **)&d->optional.scoreboard, n * EF_SCOREBOARD_LEN(rows) * sizeof(int64_t));
+        if (e == cudaSuccess) e = cudaMemset(d->optional.scoreboard, 0xFF, n * EF_SCOREBOARD_LEN(rows) * sizeof(int64_t));
     }
     if (e == cudaSuccess && (outputs & (EF_WANT_ALL & ~(EF_WANT_PREVIEWS | EF_WANT_OTHER_VIEW)))) {
         EfOptional *x = NULL;
@@ -1427,12 +1442,12 @@ EfDevice *ef_cuda_create(int32_t games, int32_t tile_cap, int32_t unit_cap, int3
         size_t t = (size_t)(techs > 0 ? techs : 1);
         e = cudaMalloc((void **)&d->out.other_views, n * d->view_size);
         if (e == cudaSuccess) e = cudaMalloc(&d->out.other_scalars, n * EF_OUT_SCALARS * sizeof(int32_t));
-        if (e == cudaSuccess) e = cudaMalloc(&d->out.other_players, n * EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
+        if (e == cudaSuccess) e = cudaMalloc(&d->out.other_players, n * rows * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
         if (e == cudaSuccess) e = cudaMalloc(&d->out.other_tech, n * t * sizeof(int16_t));
         /* all bits set: no view written (viewer -1) and -1 in every exported integer */
         if (e == cudaSuccess) e = cudaMemset(d->out.other_views, 0xFF, n * d->view_size);
         if (e == cudaSuccess) e = cudaMemset(d->out.other_scalars, 0xFF, n * EF_OUT_SCALARS * sizeof(int32_t));
-        if (e == cudaSuccess) e = cudaMemset(d->out.other_players, 0xFF, n * EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
+        if (e == cudaSuccess) e = cudaMemset(d->out.other_players, 0xFF, n * rows * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
         if (e == cudaSuccess) e = cudaMemset(d->out.other_tech, 0xFF, n * t * sizeof(int16_t));
     }
     if (e == cudaSuccess) e = cudaMalloc(&d->d_tables, sizeof(EfTables));
@@ -1566,7 +1581,7 @@ int ef_cuda_run_views(EfDevice *d, const int32_t *viewers, int32_t threads) {
 }
 
 /* Copy the views and the results (code and argument per slot) of the last run to the host. */
-int ef_cuda_read_views(EfDevice *d, EfView *views, int32_t *results) {
+int ef_cuda_read_views(EfDevice *d, EfView *views, EfResult *results) {
     cudaError_t e = ef_copy(d, views, d->d_views, (size_t)d->games * d->view_size, cudaMemcpyDeviceToHost);
     if (e == cudaSuccess) e = ef_copy(d, results, d->d_results, (size_t)d->games * sizeof(EfResult), cudaMemcpyDeviceToHost);
     return (int)e;
@@ -1718,6 +1733,19 @@ int ef_cuda_read_slots(EfDevice *d, int32_t *status, int32_t *winners, EfResult 
     return (int)e;
 }
 
+/* per slot: who won and each player's team (status.h EfTeamRow), read from the blocks as they
+ * stand */
+int ef_cuda_read_teams(EfDevice *d, EfTeamRow *teams) {
+    size_t bytes = (size_t)d->games * sizeof(EfTeamRow);
+    cudaError_t e = cudaDeviceSynchronize();
+    if (e == cudaSuccess && d->d_teams == NULL) e = cudaMalloc(&d->d_teams, bytes);
+    if (e != cudaSuccess) return (int)e;
+    k_teams<<<(unsigned)((d->games + 31) / 32), 32>>>(d->d_games, d->caps, d->games, d->d_status, d->d_winners, d->d_teams);
+    e = cudaGetLastError();
+    if (e == cudaSuccess) e = ef_copy(d, teams, d->d_teams, bytes, cudaMemcpyDeviceToHost);
+    return (int)e;
+}
+
 /* every playing slot's rows, packed by `offsets` (one per slot, from the counts), `total` rows */
 int ef_cuda_read_rows(EfDevice *d, const int64_t *offsets, int64_t total, EfRow *rows, int32_t threads) {
     if (threads <= 0 || threads > 1024 || total < 0) return (int)cudaErrorInvalidValue;
@@ -1762,6 +1790,7 @@ typedef struct {
     uint64_t other_tiles, other_scalars, other_players, other_tech;   /* the same */
     uint64_t menu_stride, view_stride;
     int32_t max_rows, planes, cells, techs;
+    int32_t seats, pad;   /* the player rows per slot, which `progression` and `scoreboard` follow */
 } EfExports;
 
 int ef_cuda_exports(EfDevice *d, EfExports *x) {
@@ -1790,6 +1819,8 @@ int ef_cuda_exports(EfDevice *d, EfExports *x) {
     x->planes = EF_VIEW_PLANES;
     x->cells = d->out.cells;
     x->techs = d->out.techs;
+    x->seats = d->out.seats;
+    x->pad = 0;
     return 0;
 }
 

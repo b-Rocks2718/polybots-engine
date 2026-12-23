@@ -114,6 +114,7 @@ EF_FN int32_t ef_game_dump(const EfGame *g, int64_t *out, int32_t capacity) {
     ef_put(&d, g->naming_case); ef_put(&d, g->version);
     ef_put(&d, g->rules_mode); ef_put(&d, g->game_type); ef_put(&d, g->turn_limit); ef_put(&d, g->score_limit);
     ef_put(&d, g->death_condition); ef_put(&d, g->action_limit);
+    for (int p = 0; p < g->player_count; p++) ef_put(&d, g->team_id[p]);
     ef_put(&d, g->current_turn); ef_put(&d, g->current_player_index); ef_put(&d, g->current_unit_id);
     ef_put(&d, g->needs_routes); ef_put(&d, g->current_state);
     ef_put(&d, (int64_t)g->current_command); ef_put(&d, (int64_t)g->decisions); ef_put(&d, (int64_t)g->commands);

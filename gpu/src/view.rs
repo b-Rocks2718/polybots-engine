@@ -31,7 +31,7 @@ pub struct EfTaskView {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EfLighthouseView {
     pub tile: i16,
-    pub explorers: [i16; 5],
+    pub explorers: [i16; MAX_PLAYERS],
 }
 
 #[repr(C)]

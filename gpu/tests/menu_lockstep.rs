@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 const CATALOG: &str = include_str!("../../rules/rules-124.json");
 const END_TURN: i32 = 15;
 /// size, tribes, seed
-const GAMES: [(i32, &[i32], i32); 10] = [
+const GAMES: [(i32, &[i32], i32); 13] = [
     (11, &[7, 7], 41),
     (11, &[7, 7, 7, 7], 42),
     (14, &[7, 7], 43),
@@ -33,6 +33,10 @@ const GAMES: [(i32, &[i32], i32); 10] = [
     // larger boards; random play, a smoke test
     (20, &[7, 7, 7], 49),
     (30, &[2, 4, 6, 9], 50),
+    // five and six seats
+    (11, &[2, 4, 6, 9, 7], 51),
+    (14, &[2, 4, 6, 9, 7, 12], 52),
+    (30, &[2, 4, 6, 9, 7, 12], 53),
 ];
 
 #[derive(Default)]

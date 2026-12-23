@@ -1,11 +1,12 @@
 //! A batch of game blocks that stays in GPU memory (`kernel/device.cu`). Blocks are uploaded
 //! into slots, kernels run over all slots, and outputs are read back when asked for.
 
+use crate::outputs::TeamRow;
 use crate::state::{self, Block, EfGame};
 use crate::step::EfMove;
 use crate::tables::{DeviceTables, EfTables, KernelResult};
 use crate::view::{EfView, Views};
-use engine_fast_batch::outputs::{Plane, OUTPUTS};
+use engine_fast_batch::outputs::{Plane, OUTPUTS, VIEW_SEATS};
 use std::os::raw::c_void;
 
 extern "C" {
@@ -16,6 +17,7 @@ extern "C" {
         max_rows: i32,
         techs: i32,
         outputs: i32,
+        seats: i32,
         error: *mut i32,
     ) -> *mut c_void;
     fn ef_cuda_exports(device: *mut c_void, x: *mut Exports) -> i32;
@@ -85,6 +87,7 @@ extern "C" {
         results: *mut KernelResult,
         counts: *mut i32,
     ) -> i32;
+    fn ef_cuda_read_teams(device: *mut c_void, teams: *mut TeamRow) -> i32;
     fn ef_cuda_read_rows(
         device: *mut c_void,
         offsets: *const i64,
@@ -117,9 +120,9 @@ pub struct Exports {
     pub income: u64,
     /// int32 per tile (`cells` per slot); 0 without
     pub city_score: u64,
-    /// int32 x `PROGRESSION_LEN` per slot; 0 without
+    /// int32 x `progression_len(seats)` per slot; 0 without
     pub progression: u64,
-    /// int64 x `SCOREBOARD_LEN` (`VIEW_SEATS` x 2) per slot; 0 without
+    /// int64 x 2 x `seats` per slot; 0 without
     pub scoreboard: u64,
     /// the other seat's view (`Outputs::other_view`), laid out as `tiles`, `scalars`,
     /// `players` and `tech` (its planes at `other_tiles + g * view_stride`); 0 without
@@ -133,6 +136,9 @@ pub struct Exports {
     pub planes: i32,
     pub cells: i32,
     pub techs: i32,
+    /// the player rows per slot (`DeviceBatch::with_seats`)
+    pub seats: i32,
+    pub pad: i32,
 }
 
 /// The optional outputs a batch computes: each is allocated and computed only when asked for.
@@ -346,6 +352,8 @@ pub struct DeviceBatch {
     caps: (i32, i32),
     /// every slot's legal-list capacity (`menu::DEFAULT_ROWS` unless asked otherwise)
     max_rows: usize,
+    /// the seats every slot has room for in the exported arrays
+    max_seats: usize,
 }
 
 // SAFETY: the handle is owned by this value alone and every call through it takes `&mut
@@ -396,6 +404,21 @@ impl DeviceBatch {
         max_rows: usize,
         tables: &DeviceTables,
     ) -> Result<DeviceBatch, String> {
+        DeviceBatch::with_seats(games, caps, techs, outputs, max_rows, VIEW_SEATS, tables)
+    }
+
+    /// As `with_rows`, with `max_seats` player rows per slot in the exported arrays (4 to 6;
+    /// `VIEW_SEATS`, 4, otherwise). The blocks hold six seats whatever it is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_seats(
+        games: usize,
+        caps: (i32, i32),
+        techs: usize,
+        outputs: Outputs,
+        max_rows: usize,
+        max_seats: usize,
+        tables: &DeviceTables,
+    ) -> Result<DeviceBatch, String> {
         crate::menu::menu_size(max_rows)?;
         let mut error = 0;
         let games_i = i32::try_from(games).map_err(|_| "too many games")?;
@@ -409,6 +432,7 @@ impl DeviceBatch {
                 max_rows as i32,
                 techs,
                 outputs.flags(),
+                max_seats as i32,
                 &mut error,
             )
         };
@@ -420,6 +444,7 @@ impl DeviceBatch {
             games,
             caps,
             max_rows,
+            max_seats,
         };
         // SAFETY: a live handle and a valid tables block.
         check(unsafe { ef_cuda_set_tables(handle, &*tables.block) })?;
@@ -438,6 +463,19 @@ impl DeviceBatch {
     /// Every slot's legal-list capacity.
     pub fn max_rows(&self) -> usize {
         self.max_rows
+    }
+
+    /// The seats every slot has room for in the exported arrays.
+    pub fn max_seats(&self) -> usize {
+        self.max_seats
+    }
+
+    /// Every slot's teams and winning team, from its block, status and winner on the device.
+    pub fn read_teams(&mut self) -> Result<Vec<TeamRow>, String> {
+        let mut teams = vec![TeamRow::EMPTY; self.games];
+        // SAFETY: a live handle; one row per slot.
+        check(unsafe { ef_cuda_read_teams(self.handle, teams.as_mut_ptr()) })?;
+        Ok(teams)
     }
 
     pub fn is_empty(&self) -> bool {

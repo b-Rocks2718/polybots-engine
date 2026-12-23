@@ -43,7 +43,7 @@ int32_t ef_twin_layout(int64_t *out, int32_t capacity) {
         (int64_t)ef_tiles_offset(EF_MAX_UNITS), offsetof(EfGame, naming_seeds),
         (int64_t)ef_block_size(EF_MAX_TILES, EF_MAX_UNITS), offsetof(EfGame, tile_cap),
         sizeof(EfAction), offsetof(EfAction, w), offsetof(EfAction, p), offsetof(EfAction, list),
-        offsetof(EfGame, actions),
+        offsetof(EfGame, actions), offsetof(EfTile, explorers_mask_n), offsetof(EfGame, team_id),
     };
     int32_t n = (int32_t)(sizeof v / sizeof v[0]);
     for (int32_t i = 0; i < n && i < capacity; i++) out[i] = v[i];
@@ -187,25 +187,39 @@ int32_t ef_twin_queries(const EfGame *g, const EfTables *t, int32_t viewer, int1
 }
 
 /* outputs.h ef_progression_row of `viewer`'s view on the host build: the view into `view` (of
- * ef_view_size(g->tile_cap) bytes), its row into `out` (EF_PROGRESSION_LEN int32) */
-int32_t ef_twin_progression(const EfGame *g, const EfTables *t, int32_t viewer, EfView *view, int32_t *out, int64_t *arg) {
+ * ef_view_size(g->tile_cap) bytes), its row for `seats` seats into `out` (EF_PROGRESSION_LEN
+ * int32) */
+int32_t ef_twin_progression(const EfGame *g, const EfTables *t, int32_t viewer, int32_t seats, EfView *view, int32_t *out, int64_t *arg) {
     EfResult r = ef_game_check(g, g->tile_cap, g->unit_cap);
     if (r.code == EF_OK) r = ef_view_write(g, t, viewer, view);
-    if (r.code == EF_OK) ef_progression_row(g, view, out);
+    if (r.code == EF_OK) ef_progression_row(g, view, seats, out);
     *arg = r.arg;
     return r.code;
 }
-int32_t ef_twin_progression_len(void) { return EF_PROGRESSION_LEN; }
+int32_t ef_twin_progression_len(int32_t seats) { return EF_PROGRESSION_LEN(seats); }
 int32_t ef_twin_planes(void) { return EF_PLANES; }
 
-/* outputs.h ef_scoreboard_row for `viewer` on the host build: EF_SCOREBOARD_LEN int64 into `out` */
-int32_t ef_twin_scoreboard(const EfGame *g, int32_t viewer, int64_t *out, int64_t *arg) {
+/* outputs.h ef_scoreboard_row for `viewer` on the host build: EF_SCOREBOARD_LEN int64 for `seats` seats into `out` */
+int32_t ef_twin_scoreboard(const EfGame *g, int32_t viewer, int32_t seats, int64_t *out, int64_t *arg) {
     EfResult r = ef_game_check(g, g->tile_cap, g->unit_cap);
-    if (r.code == EF_OK) r = ef_scoreboard_row(g, viewer, out);
+    if (r.code == EF_OK) r = ef_scoreboard_row(g, viewer, seats, out);
     *arg = r.arg;
     return r.code;
 }
-int32_t ef_twin_scoreboard_len(void) { return EF_SCOREBOARD_LEN; }
+int32_t ef_twin_scoreboard_len(int32_t seats) { return EF_SCOREBOARD_LEN(seats); }
+
+/* turns.h ef_winner on the host build: the player selected and whether the game is complete */
+int32_t ef_twin_winner(EfGame *g, int32_t *selected, int32_t *completed, int64_t *arg) {
+    int done = 0;
+    EfResult r = ef_game_check(g, g->tile_cap, g->unit_cap);
+    if (r.code == EF_OK) r = ef_winner(g, selected, &done);
+    *completed = done;
+    *arg = r.arg;
+    return r.code;
+}
+/* status.h ef_team_row on the host build, as int32: the winning team, the winning seats' bits
+ * and EF_MAX_PLAYERS - 1 team ids */
+void ef_twin_teams(const EfGame *g, int32_t status, int32_t winner, EfTeamRow *out) { ef_team_row(g, status, winner, out); }
 
 /* outputs.h ef_other_view for the player to move; the view's viewer is EF_NONE when there is no
  * other seat */

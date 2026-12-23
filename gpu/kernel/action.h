@@ -8,6 +8,8 @@
 
 #include "ef.h"
 
+#define EF_MAX_PLAYERS 7        /* six seats and Nature */
+
 typedef struct { int32_t x, y; } EfXy;
 
 /* mapgen/candidate.rs Continent, the parts a lost city reads or records: the weights as f32
@@ -41,7 +43,7 @@ typedef struct {
     union {
         EfXy path[EF_PATH_TILES];
         EfTrigger triggers[EF_RESIGN_TRIGGERS];
-        int32_t players[5];
+        int32_t players[EF_MAX_PLAYERS];
     } list;
 } EfAction;
 

@@ -136,12 +136,27 @@ EF_FN EfRankKey ef_rank_key(const EfGame *g, int k) {
     return r;
 }
 
+/* state.rs teams_in_use: whether two players share a team */
+EF_FN int ef_teams_in_use(const EfGame *g) {
+    for (int k = 1; k < g->player_count; k++)
+        for (int q = 0; q < k; q++)
+            if (g->team_id[k] == g->team_id[q]) return 1;
+    return 0;
+}
+
+/* turns.rs winner's `wiped`: when an eliminated player went, a resignation from when it was made */
+EF_FN int64_t ef_eliminated_at(const EfPlayer *p) {
+    return p->resigned_at_command >= 0 ? p->resigned_at_command : p->wiped_at_command;
+}
+
 /* turns.rs winner: (rank-first player, whether the game is complete); refreshes every
- * player's capital_count_cache */
+ * player's capital_count_cache. In a team game it is also complete once one team is left, and
+ * where capitals win, once one team's seats hold them all between them; then the first of that
+ * team's living seats in the ranking is selected. */
 EF_BIG EfResult ef_winner(EfGame *g, int32_t *selected_id, int *completed) {
     int playable = 0;
     for (int k = 0; k < g->player_count; k++) playable += g->players[k].id != EF_NATURE;
-    if (playable < 2 || playable > 4 || g->player_count > 5 || g->rules_mode == 7) return ef_err(EF_ERR_WINNER_SCOPE, 0);
+    if (playable < 2 || playable > EF_MAX_PLAYERS - 1 || g->player_count > EF_MAX_PLAYERS || g->rules_mode == 7) return ef_err(EF_ERR_WINNER_SCOPE, 0);
     int32_t starts[EF_MAX_PLAYERS], ids[EF_MAX_PLAYERS];
     for (int k = 0; k < g->player_count; k++) {
         const EfPlayer *p = &g->players[k];
@@ -181,35 +196,65 @@ EF_BIG EfResult ef_winner(EfGame *g, int32_t *selected_id, int *completed) {
         else if (g->players[k].wiped_at_command != -1) eliminated[ne++] = k;
         else active[na++] = k;
     }
-    if (ne > 3) return ef_err(EF_ERR_ELIMINATED_RANKING, 0);
-    {
+    if (ne > 3) {
+        for (int i = 1; i < ne; i++) {
+            int j = i;
+            while (j > 0 && ef_eliminated_at(&g->players[eliminated[j - 1]]) < ef_eliminated_at(&g->players[eliminated[j]])) {
+                int x = eliminated[j]; eliminated[j] = eliminated[j - 1]; eliminated[j - 1] = x;
+                j--;
+            }
+        }
+    } else {
         const int pairs[3][2] = { { 0, 1 }, { 0, 2 }, { 1, 2 } };
         int count = ne == 2 ? 1 : ne == 3 ? 3 : 0;
         for (int k = 0; k < count; k++) {
             int a = pairs[k][0], b = pairs[k][1];
-            const EfPlayer *pa = &g->players[eliminated[a]], *pb = &g->players[eliminated[b]];
-            int64_t wa = pa->resigned_at_command >= 0 ? pa->resigned_at_command : pa->wiped_at_command;
-            int64_t wb = pb->resigned_at_command >= 0 ? pb->resigned_at_command : pb->wiped_at_command;
-            if (wa < wb) { int x = eliminated[a]; eliminated[a] = eliminated[b]; eliminated[b] = x; }
+            if (ef_eliminated_at(&g->players[eliminated[a]]) < ef_eliminated_at(&g->players[eliminated[b]])) { int x = eliminated[a]; eliminated[a] = eliminated[b]; eliminated[b] = x; }
         }
     }
     for (int k = 0; k < ne; k++) active[na++] = eliminated[k];
     if (nature >= 0) active[na++] = nature;
     int selected = active[0];
-    int real = 0, alive_count = 0;
+    int real = 0, alive_count = 0, living[EF_MAX_PLAYERS];
     for (int k = 0; k < n; k++) {
+        living[k] = 0;
         if (ids[k] == EF_NATURE) continue;
         int a = ef_alive(g, ids[k]);
+        living[k] = a;
         alive_count += a;
         real += a && !g->players[ef_player_index(g, ids[k])].auto_play;
+    }
+    /* the team that has won, if the game has teams and one has (EF_NONE for none) */
+    int standing = 0, holding = 0;
+    if (ef_teams_in_use(g)) {
+        int left = EF_NONE, one_left = 1, held = EF_NONE, one_holds = 1;
+        for (int k = 0; k < n; k++) {
+            if (ids[k] == EF_NATURE) continue;
+            if (living[k]) {
+                if (left != EF_NONE && left != g->team_id[k]) one_left = 0;
+                left = g->team_id[k];
+            }
+            /* the team whose hands this seat's original capital is in */
+            int by = starts[k] == 0 || starts[k] == EF_NATURE ? EF_NONE : ef_player_index(g, starts[k]);
+            if (by == EF_NONE || (held != EF_NONE && held != g->team_id[by])) one_holds = 0;
+            else held = g->team_id[by];
+        }
+        standing = one_left && left != EF_NONE;
+        holding = g->win_by_capital && g->turn_limit <= 0 && one_holds && held != EF_NONE;
+        if (standing || holding) {
+            int team = standing ? left : held;
+            for (int r = 0; r < na; r++)
+                if (living[active[r]] && g->team_id[active[r]] == team) { selected = active[r]; break; }
+        }
     }
     int64_t capitals_selected = 0;
     for (int q = 0; q < n; q++) capitals_selected += ids[q] != EF_NATURE && starts[q] == ids[selected];
     int done;
     if ((real < 2 && (g->game_type == 1 || g->game_type == 4)) || real == 0) done = 1;
     else if (g->win_by_extermination && alive_count == 1) done = 1;
+    else if (standing) done = 1;
     else if (g->turn_limit > 0) done = (int64_t)g->current_turn >= g->turn_limit;
-    else if (g->win_by_capital && capitals_selected == (int64_t)g->player_count - 1) done = 1;
+    else if (g->win_by_capital && (holding || capitals_selected == (int64_t)g->player_count - 1)) done = 1;
     else done = g->score_limit > 0 && g->players[selected].score >= g->score_limit;
     *selected_id = ids[selected];
     *completed = done;

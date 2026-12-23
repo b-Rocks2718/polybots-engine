@@ -25,10 +25,11 @@ pub const MAX_UNITS: usize = 2 * MAX_TILES + 32;
 /// measured (465, 30 x 30 with 4 seats over 6 000 decisions);
 /// a game that would pass it stops with the device's unit-table capacity, never wraps.
 pub const DEFAULT_UNIT_CAP: usize = 1024;
-pub const MAX_PLAYERS: usize = 5;
+/// six seats and Nature
+pub const MAX_PLAYERS: usize = 7;
 pub const MAX_TECH: usize = 56;
 pub const MAX_TASKS: usize = 10;
-pub const MAX_TRIGGERS: usize = 8;
+pub const MAX_TRIGGERS: usize = 10;
 pub const NAMING_SEEDS: usize = 1024;
 pub const MAX_ACTIONS: usize = 512;
 pub const NONE: i32 = -1;
@@ -134,7 +135,7 @@ pub struct EfTile {
     pub available_population_n: i16,
     pub owner_n: u8,
     pub capital_of_n: u8,
-    pub explorers_n: [u8; 5],
+    pub explorers_n: [u8; MAX_PLAYERS],
     pub terrain_n: i8,
     pub climate_n: i8,
     pub altitude_n: i8,
@@ -151,6 +152,7 @@ pub struct EfTile {
     pub effects_n: [i8; 5],
     /// the explorers as bits (kernel/query.h ef_explorer_bit), kept with `explorers_n`
     pub explorers_mask_n: u8,
+    pub pad: [i8; 2],
 }
 
 #[repr(C)]
@@ -313,6 +315,9 @@ pub struct EfGame {
     pub actions_len: i32,
     pub tile_cap: i32,
     pub unit_cap: i32,
+    /// the team of each player, in `players` order: its own index in a game without teams
+    pub team_id: [u8; MAX_PLAYERS],
+    pub team_pad: u8,
     pub triggers: [EfTrigger; MAX_TRIGGERS],
     pub actions: [crate::action::EfAction; MAX_ACTIONS],
     pub players: [EfPlayer; MAX_PLAYERS],
@@ -636,6 +641,9 @@ pub fn to_device_with(g: &Game, tile_cap: i32, unit_cap: i32) -> Result<Block, S
     d.score_limit = f.score_limit;
     d.death_condition = f.death_condition;
     d.action_limit = f.action_limit as i64;
+    for (k, team) in d.team_id.iter_mut().enumerate().take(g.players.len()) {
+        *team = f.teams.get(k).copied().unwrap_or(k as u8);
+    }
     d.current_turn = g.current_turn;
     d.current_player_index = g.current_player_index;
     d.current_unit_id = g.current_unit_id;
@@ -946,6 +954,9 @@ pub fn from_device(d: &Block, template: &Game) -> Result<Game, String> {
     }
     let tiles_len = count(d.tile_count, d.tile_cap.max(0) as usize, "tile count")?;
     let players_len = count(d.player_count, MAX_PLAYERS, "player count")?;
+    if d.team_id[..players_len] != template.fixed.teams[..] {
+        return Err("the block's teams are not the template's".into());
+    }
     // free slots are left out, so the used ones are renumbered
     let mut unit_of = HashMap::new();
     let mut list_of = HashMap::new();
@@ -1178,7 +1189,7 @@ fn player_from(p: &EfPlayer) -> Result<Player, String> {
         conversions: (t.has_conversions != 0).then_some(t.conversions),
         explored_tiles: (t.has_explored_tiles != 0).then_some(t.explored_tiles),
     })?;
-    let relation_ids: Inline<i32, 5> = short(p.relations_len, &p.relation_ids, "relations", |v| v)?;
+    let relation_ids: Inline<i32, MAX_PLAYERS> = short(p.relations_len, &p.relation_ids, "relations", |v| v)?;
     let mut relations = Inline::new();
     for (i, &id) in relation_ids.iter().enumerate() {
         let r = &p.relations[i];
@@ -1195,7 +1206,7 @@ fn player_from(p: &EfPlayer) -> Result<Player, String> {
             },
         ));
     }
-    let senders: Inline<i32, 5> = short(p.messages_len, &p.message_senders, "messages", |v| v)?;
+    let senders: Inline<i32, MAX_PLAYERS> = short(p.messages_len, &p.message_senders, "messages", |v| v)?;
     let mut messages = Inline::new();
     for (i, &sender) in senders.iter().enumerate() {
         messages.push(Message {

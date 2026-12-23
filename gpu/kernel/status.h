@@ -45,6 +45,34 @@ EF_BIG EfResult ef_frame_winner(EfGame *g, int *has, int32_t *winner) {
     return ef_ok();
 }
 
+/* Who won, for a batch's team calls: the winning team and its living seats (bit id - 1), none
+ * until the game has ended (EF_NONE and 0); and each player's team, EF_NONE past the seats and
+ * throughout for a slot that holds no game. */
+typedef struct {
+    int32_t winning_team, winning_seats;
+    int32_t team_ids[EF_MAX_PLAYERS - 1];
+} EfTeamRow;
+
+/* batch winning_team, winning_seats and team_ids of a slot of status `status` whose winner is
+ * the player `winner`; the block is read only for a status that says it holds a game */
+EF_FN void ef_team_row(const EfGame *g, int32_t status, int32_t winner, EfTeamRow *out) {
+    out->winning_team = EF_NONE;
+    out->winning_seats = 0;
+    int n = 0, held = status == EF_PLAYING || status == EF_ENDED_STATUS || status == EF_TRUNCATED;
+    for (int k = 0; held && k < g->player_count; k++)
+        if (g->players[k].id != EF_NATURE && n < EF_MAX_PLAYERS - 1) out->team_ids[n++] = g->team_id[k];
+    while (n < EF_MAX_PLAYERS - 1) out->team_ids[n++] = EF_NONE;
+    if (status != EF_ENDED_STATUS) return;
+    int w = ef_player_index(g, winner);
+    if (w == EF_NONE) return;
+    out->winning_team = g->team_id[w];
+    for (int k = 0; k < g->player_count; k++) {
+        int32_t id = g->players[k].id;
+        if (id < 1 || id >= EF_MAX_PLAYERS || g->team_id[k] != g->team_id[w]) continue;
+        if (id == winner || ef_alive(g, id)) out->winning_seats |= 1 << (id - 1);
+    }
+}
+
 /* batch Slot::refresh: the status, the winner where it ended, and where it is playing the
  * mover's view (when `view` is not 0) and the legal list */
 EF_BIG EfResult ef_refresh(EfGame *g, const EfTables *t, EfMenuWork *w, EfMenu *m, EfView *view, int32_t *status,

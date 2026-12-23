@@ -67,8 +67,7 @@
     X(EF_ERR_DISBAND_TILE, "disband tile", 0) \
     X(EF_ERR_ACHIEVEMENTS, "achievement tracking not implemented", 0) \
     X(EF_ERR_END_COMMAND_IMPROVEMENT, "end-command improvement data", 0) \
-    X(EF_ERR_WINNER_SCOPE, "winner check outside 2-4 players or in Tutorial", 0) \
-    X(EF_ERR_ELIMINATED_RANKING, "ranking more than three eliminated players not implemented", 0) \
+    X(EF_ERR_WINNER_SCOPE, "winner check outside 2-6 players or in Tutorial", 0) \
     X(EF_ERR_NO_PLAYER_ALIVE, "no player alive", 0) \
     X(EF_ERR_EMBASSY_INCOME, "embassy income", 0) \
     X(EF_ERR_WORK_TILE, "work tile", 0) \

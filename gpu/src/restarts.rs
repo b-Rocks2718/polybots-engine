@@ -9,10 +9,10 @@
 
 use crate::menu::Row;
 use crate::state as device;
-use engine_fast::reset::{self, Config};
+use engine_fast::reset::{self, Match};
 use engine_fast::state::Game;
 use engine_fast::tables::Tables;
-use engine_fast_batch::{Status, SKIP};
+use engine_fast_batch::{seats_fit, Status, SKIP};
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
@@ -24,7 +24,7 @@ pub const PAGE: usize = 64;
 
 /// What starting one game gave.
 pub struct Started {
-    pub config: Config,
+    pub config: Match,
     /// the board's tile count, or why the slot is stopped: refused (an error) or failed (a
     /// panic, with its message, as `engine_fast_batch`'s guarded keeps it)
     pub outcome: Result<usize, (Status, String)>,
@@ -57,11 +57,13 @@ pub struct Rules {
     pub tables: Tables,
     /// tiles, units
     pub caps: (i32, i32),
+    /// the most seats a game may have (the exported arrays' player rows)
+    pub max_seats: usize,
 }
 
 impl Rules {
     /// Start `configs` in order into one page.
-    pub fn page(&self, configs: Vec<Config>) -> Page {
+    pub fn page(&self, configs: Vec<Match>) -> Page {
         let stride = device::block_size(self.caps.0, self.caps.1) / 8;
         let mut words = vec![0u64; configs.len() * stride];
         let started = configs
@@ -84,9 +86,10 @@ impl Rules {
     }
 
     /// One game's block; an error refuses the slot, a panic fails it.
-    fn start(&self, config: &Config) -> Result<device::Block, (Status, String)> {
+    fn start(&self, config: &Match) -> Result<device::Block, (Status, String)> {
+        seats_fit(config.config.tribes.len(), self.max_seats).map_err(|e| (Status::Refused, e))?;
         let r = catch_unwind(AssertUnwindSafe(|| {
-            reset::reset(config, &self.catalog, &self.tables)
+            reset::reset_match(config, &self.catalog, &self.tables)
         }));
         let game = match r {
             Ok(Ok(g)) => g,
@@ -98,8 +101,8 @@ impl Rules {
 
     /// `configs` started on `workers` scoped threads, in pages of at most `per_page` games, in
     /// order.
-    pub fn pages(&self, configs: &[Config], workers: usize, per_page: usize) -> Vec<Page> {
-        let chunks: Vec<&[Config]> = configs.chunks(per_page.max(1)).collect();
+    pub fn pages(&self, configs: &[Match], workers: usize, per_page: usize) -> Vec<Page> {
+        let chunks: Vec<&[Match]> = configs.chunks(per_page.max(1)).collect();
         let next = Mutex::new(0usize);
         let mut done: Vec<(usize, Page)> = std::thread::scope(|s| {
             let handles: Vec<_> = (0..workers.clamp(1, chunks.len().max(1)))
@@ -142,7 +145,7 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 #[derive(Default)]
 struct Queue {
     /// pages to build: their number and games
-    jobs: VecDeque<(u64, Vec<Config>)>,
+    jobs: VecDeque<(u64, Vec<Match>)>,
     /// pages built, by number, or the panic that stopped one (outside the guarded start)
     built: BTreeMap<u64, Result<Page, String>>,
     stop: bool,
@@ -214,7 +217,7 @@ impl Bank {
 
     /// Start `configs` in the background, after every game queued before them. Every queued
     /// game's block is held until it is handed out, so the caller bounds the queue.
-    pub fn queue(&mut self, configs: Vec<Config>) {
+    pub fn queue(&mut self, configs: Vec<Match>) {
         if configs.is_empty() {
             return;
         }
@@ -312,7 +315,7 @@ impl Drop for Bank {
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // used by batch (feature cuda) and host tests
 pub(crate) enum Origin {
     /// started from this configuration
-    Config(Config),
+    Config(Match),
     /// put in as it is (`GpuBatch::load_game`)
     Game(Arc<Game>),
 }
@@ -337,7 +340,7 @@ pub(crate) struct Slot {
 
 /// Validate that every reset slot is in `0..len` and appears at most once.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // used by batch (feature cuda) and host tests
-pub(crate) fn validate_reset_slots(len: usize, games: &[(usize, Config)]) -> Result<(), String> {
+pub(crate) fn validate_reset_slots<M>(len: usize, games: &[(usize, M)]) -> Result<(), String> {
     if games.is_empty() {
         return Ok(());
     }
@@ -367,7 +370,7 @@ pub(crate) fn sync_index(slots: &[Slot]) -> Vec<i32> {
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // used by batch (feature cuda) and host tests
 pub(crate) fn apply_place_outcome(
     slot: &mut Slot,
-    config: &Config,
+    config: &Match,
     outcome: &Result<usize, (Status, String)>,
     caps_tiles: usize,
     mixed_boards: &mut bool,
@@ -400,6 +403,7 @@ pub(crate) fn apply_place_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine_fast::reset::Config;
 
     const CATALOG: &str = include_str!("../../rules/rules-124.json");
 
@@ -409,10 +413,11 @@ mod tests {
             catalog: CATALOG.to_owned(),
             tables,
             caps: device::default_caps(11 * 11),
+            max_seats: 4,
         })
     }
 
-    fn configs(n: i32) -> Vec<Config> {
+    fn configs(n: i32) -> Vec<Match> {
         (0..n)
             .map(|k| Config {
                 rules: 124,
@@ -428,6 +433,7 @@ mod tests {
                 },
                 action_limit: 100,
             })
+            .map(Match::from)
             .collect()
     }
 
@@ -451,7 +457,7 @@ mod tests {
         assert!(one.iter().filter(|(_, o)| o.is_err()).count() == 3);
         let (tiles, units) = r.caps;
         let block = device::to_device_with(
-            &reset::reset(&c[0], CATALOG, &r.tables).unwrap(),
+            &reset::reset_match(&c[0], CATALOG, &r.tables).unwrap(),
             tiles,
             units,
         )
@@ -503,8 +509,8 @@ mod tests {
         assert!(got == flat([r.page(c)]));
     }
 
-    fn simple_config(seed: i32, size: i32) -> Config {
-        Config {
+    fn simple_config(seed: i32, size: i32) -> Match {
+        Match::from(Config {
             rules: 124,
             seed,
             size,
@@ -512,17 +518,17 @@ mod tests {
             mode: 4,
             tribes: vec![7, 7],
             action_limit: 100,
-        }
+        })
     }
 
     #[test]
     fn validate_reset_slots_rejects_oob_and_duplicates() {
-        assert!(validate_reset_slots(0, &[]).is_ok());
+        assert!(validate_reset_slots::<Match>(0, &[]).is_ok());
         assert_eq!(
             validate_reset_slots(0, &[(0, simple_config(1, 11))]).unwrap_err(),
             "slot out of range"
         );
-        assert!(validate_reset_slots(4, &[]).is_ok());
+        assert!(validate_reset_slots::<Match>(4, &[]).is_ok());
         let valid = [
             (3, simple_config(1, 11)),
             (0, simple_config(2, 11)),

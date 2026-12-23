@@ -13,15 +13,15 @@ enum {
     EF_PLANE_CITY_UNITS, EF_PLANE_CITY_SIEGE, EF_PLANE_BORDER_EDGES, EF_PLANE_HIDDEN_ENEMY_NEARBY, EF_PLANES
 };
 /* outputs.rs PROGRESSION: units lost, start tile, revealed resources; monuments; tasks of three;
- * lighthouses of six; embassies of two per player row */
+ * lighthouses of a tile and an explorer per seat and Nature; embassies of two per player row.
+ * `seats` is the batch's max_seats, 4 to 6 (EF_VIEW_SEATS to EF_MAX_PLAYERS - 1) */
+#define EF_VIEW_SEATS 4
 #define EF_PROGRESSION_MONUMENTS 8
 #define EF_PROGRESSION_LIGHTHOUSES 4
-#define EF_PROGRESSION_SEATS 4
-#define EF_PROGRESSION_LEN (3 + EF_PROGRESSION_MONUMENTS + EF_MAX_TASKS * 3 + EF_PROGRESSION_LIGHTHOUSES * 6 + EF_PROGRESSION_SEATS * 2)
+#define EF_PROGRESSION_LEN(seats) (3 + EF_PROGRESSION_MONUMENTS + EF_MAX_TASKS * 3 + EF_PROGRESSION_LIGHTHOUSES * (2 + (seats)) + (seats) * 2)
 /* outputs.rs SCOREBOARD: (seat, score) per non-Nature player, viewer first then ascending by seat */
-#define EF_SCOREBOARD_SEATS 4
 #define EF_SCOREBOARD_FIELDS 2
-#define EF_SCOREBOARD_LEN (EF_SCOREBOARD_SEATS * EF_SCOREBOARD_FIELDS)
+#define EF_SCOREBOARD_LEN(seats) ((seats) * EF_SCOREBOARD_FIELDS)
 
 /* where one slot's optional outputs from the game go, NULL for one not asked for: per plane
  * one int16 per tile, the income (one int32), the city score (one int32 per tile) */
@@ -424,10 +424,10 @@ EF_FN int32_t ef_embassy_read(const EfGame *g, int32_t of, int32_t other) {
     return i == EF_NONE ? 0 : ef_relation_read(g, i, other).embassy_level;
 }
 
-/* outputs.rs progression_row: view `v` of `g` laid out in EF_PROGRESSION_LEN int32, -1 past each
- * list's end (lists longer than their rows are cut, as the view's exports are) */
-EF_FN void ef_progression_row(const EfGame *g, const EfView *v, int32_t *out) {
-    for (int k = 0; k < EF_PROGRESSION_LEN; k++) out[k] = -1;
+/* outputs.rs progression_row: view `v` of `g` laid out in EF_PROGRESSION_LEN(seats) int32, -1 past
+ * each list's end (lists longer than their rows are cut, as the view's exports are) */
+EF_FN void ef_progression_row(const EfGame *g, const EfView *v, int32_t seats, int32_t *out) {
+    for (int k = 0; k < EF_PROGRESSION_LEN(seats); k++) out[k] = -1;
     out[0] = v->units_lost;
     out[1] = v->start_tile;
     out[2] = (int32_t)v->revealed_resources;
@@ -441,11 +441,11 @@ EF_FN void ef_progression_row(const EfGame *g, const EfView *v, int32_t *out) {
     }
     at += 3 * EF_MAX_TASKS;
     for (int k = 0; k < v->lighthouses_len && k < EF_PROGRESSION_LIGHTHOUSES; k++) {
-        at[6 * k] = v->lighthouses[k].tile;
-        for (int e = 0; e < 5; e++) at[6 * k + 1 + e] = v->lighthouses[k].explorers[e];
+        at[(2 + seats) * k] = v->lighthouses[k].tile;
+        for (int e = 0; e <= seats && e < EF_MAX_PLAYERS; e++) at[(2 + seats) * k + 1 + e] = v->lighthouses[k].explorers[e];
     }
-    at += 6 * EF_PROGRESSION_LIGHTHOUSES;
-    for (int k = 0; k < v->players_len && k < EF_PROGRESSION_SEATS; k++) {
+    at += (2 + seats) * EF_PROGRESSION_LIGHTHOUSES;
+    for (int k = 0; k < v->players_len && k < seats; k++) {
         int32_t seat = v->players[k].seat;
         at[2 * k] = ef_embassy_read(g, v->viewer, seat);
         at[2 * k + 1] = ef_embassy_read(g, seat, v->viewer);
@@ -455,8 +455,8 @@ EF_FN void ef_progression_row(const EfGame *g, const EfView *v, int32_t *out) {
 /* outputs.rs scoreboard_row: (seat, score) for every non-Nature player in the match, viewer
  * first then remaining players ascending by seat, -1 past the end. Reads strictly player ids
  * and scores (never tribe, relation, stars, cities, or tiles). */
-EF_FN EfResult ef_scoreboard_row(const EfGame *g, int32_t viewer, int64_t *out) {
-    for (int k = 0; k < EF_SCOREBOARD_LEN; k++) out[k] = -1;
+EF_FN EfResult ef_scoreboard_row(const EfGame *g, int32_t viewer, int32_t seats, int64_t *out) {
+    for (int k = 0; k < EF_SCOREBOARD_LEN(seats); k++) out[k] = -1;
     if (viewer == EF_NATURE) return ef_err(EF_ERR_VIEW_PLAYER, 0);
     int mi = ef_player_index(g, viewer);
     if (mi == EF_NONE) return ef_err(EF_ERR_VIEW_PLAYER, 0);
@@ -465,7 +465,7 @@ EF_FN EfResult ef_scoreboard_row(const EfGame *g, int32_t viewer, int64_t *out) 
         int32_t id = g->players[i].id;
         if (id != viewer && id != EF_NATURE) total++;
     }
-    if (total > EF_SCOREBOARD_SEATS) return ef_err(EF_ERR_SCOREBOARD_ROWS, 0);
+    if (total > seats) return ef_err(EF_ERR_SCOREBOARD_ROWS, 0);
     out[0] = (int64_t)g->players[mi].id;
     out[1] = g->players[mi].score;
     int count = 1;

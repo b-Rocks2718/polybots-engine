@@ -661,7 +661,7 @@ fn reset_device_skips_host_readback_and_matches_cpu() {
 
     // Empty reset_device before any games: zero traffic both ways.
     let t0 = gpu.traffic();
-    gpu.reset_device(&[]).unwrap();
+    gpu.reset_device::<Config>(&[]).unwrap();
     assert_eq!(gpu.traffic(), t0);
 
     // Initial reset_device: zero D2H bytes, device exports match CPU bit for bit.

@@ -22,6 +22,7 @@
 
 use crate::device::{DeviceBatch, Outputs};
 use crate::menu::Row;
+use crate::outputs::TeamRow;
 use crate::restarts::{
     apply_place_outcome, sync_index, validate_reset_slots, Bank, Origin, Page, Rules, Slot,
 };
@@ -29,12 +30,12 @@ use crate::state::{self as device};
 use crate::step;
 use crate::tables::DeviceTables;
 use engine_fast::from_view::{self, Extras, Fill, ViewConfig};
-use engine_fast::reset::{self, Config};
+use engine_fast::reset::{self, Match};
 use engine_fast::state::Game;
 use engine_fast::tables::Tables;
 use engine_fast::view::View;
-use engine_fast_batch::outputs::{Plane, PROGRESSION_LEN, SCOREBOARD_LEN};
-use engine_fast_batch::{Applied, Status, SKIP};
+use engine_fast_batch::outputs::{progression_len, Plane, VIEW_SEATS};
+use engine_fast_batch::{seats_fit, seats_of, Applied, Status, SKIP};
 use std::sync::Arc;
 
 const THREADS: usize = 32;
@@ -96,12 +97,13 @@ pub struct GpuBatch {
     broken: Option<String>,
 }
 
-/// Per slot, the views of the last run copied to the host: the mover's, and the other seat's
-/// (`Outputs::other_view`); each read when first asked for.
+/// Per slot, the views of the last run copied to the host: the mover's, the other seat's
+/// (`Outputs::other_view`), and the teams; each read when first asked for.
 #[derive(Default)]
 struct HostViews {
     mover: Option<Vec<Option<View>>>,
     other: Option<Vec<Option<View>>>,
+    teams: Option<Vec<TeamRow>>,
 }
 
 fn status_of(code: i32) -> Status {
@@ -158,6 +160,35 @@ impl GpuBatch {
         outputs: Outputs,
         max_rows: usize,
     ) -> Result<GpuBatch, String> {
+        GpuBatch::with_seats(
+            catalog_json,
+            games,
+            workers,
+            max_side,
+            outputs,
+            max_rows,
+            VIEW_SEATS,
+        )
+    }
+
+    /// As `with_rows`, for games of up to `max_seats` seats (4 to 6; `VIEW_SEATS`, 4,
+    /// otherwise): the exported player, progression and scoreboard rows have room for that
+    /// many, as `Batch::with_seats`.
+    pub fn with_seats(
+        catalog_json: &str,
+        games: usize,
+        workers: usize,
+        max_side: usize,
+        outputs: Outputs,
+        max_rows: usize,
+        max_seats: usize,
+    ) -> Result<GpuBatch, String> {
+        if !(VIEW_SEATS..device::MAX_PLAYERS).contains(&max_seats) {
+            return Err(format!(
+                "max_seats must be {VIEW_SEATS} to {}, not {max_seats}",
+                device::MAX_PLAYERS - 1
+            ));
+        }
         if !(1..=device::MAX_SIDE).contains(&max_side) {
             return Err(format!(
                 "the gpu backend holds boards up to {0} x {0}",
@@ -166,12 +197,13 @@ impl GpuBatch {
         }
         let tables = Tables::compile(catalog_json)?;
         let flat = DeviceTables::new(&tables)?;
-        let device = DeviceBatch::with_rows(
+        let device = DeviceBatch::with_seats(
             games,
             device::default_caps(max_side * max_side),
             tables.techs.len(),
             outputs,
             max_rows,
+            max_seats,
             &flat,
         )?;
         let caps = device.caps();
@@ -181,6 +213,7 @@ impl GpuBatch {
                 catalog: catalog_json.to_owned(),
                 tables,
                 caps,
+                max_seats,
             }),
             bank: None,
             flat,
@@ -268,10 +301,15 @@ impl GpuBatch {
         Ok(())
     }
 
+    /// The most seats a game of this batch may have.
+    pub fn max_seats(&self) -> usize {
+        self.rules.max_seats
+    }
+
     /// Start a new game in each named slot (each named once), as `Batch::reset`.
     /// Synchronizes host state (`status`, `moves`, `winner`, `reason`) for all slots; for
     /// device-mode loops that read `exports()` instead of host arrays, use `reset_device`.
-    pub fn reset(&mut self, games: &[(usize, Config)]) -> Result<(), String> {
+    pub fn reset<M: Clone + Into<Match>>(&mut self, games: &[(usize, M)]) -> Result<(), String> {
         self.usable()?;
         validate_reset_slots(self.slots.len(), games)?;
         self.sync()?;
@@ -286,7 +324,10 @@ impl GpuBatch {
     /// any slot's status or legal moves back to the host. The device arrays (`exports`) hold the
     /// new games' statuses, legal lists and views immediately; other slots are untouched; the host
     /// calls (`status`, `moves`, `views`, ...) see them after `sync`.
-    pub fn reset_device(&mut self, games: &[(usize, Config)]) -> Result<(), String> {
+    pub fn reset_device<M: Clone + Into<Match>>(
+        &mut self,
+        games: &[(usize, M)],
+    ) -> Result<(), String> {
         self.usable()?;
         validate_reset_slots(self.slots.len(), games)?;
         if games.is_empty() {
@@ -394,17 +435,21 @@ impl GpuBatch {
 
     /// `reset` of distinct slots in range. When `read_host` is false, marks the host mirror stale
     /// and skips the full-batch D2H `take_in` (`read_slots` + `read_rows`).
-    fn reset_checked(&mut self, games: &[(usize, Config)], read_host: bool) -> Result<(), String> {
+    fn reset_checked<M: Clone + Into<Match>>(
+        &mut self,
+        games: &[(usize, M)],
+        read_host: bool,
+    ) -> Result<(), String> {
         if !read_host {
             // from here the host's copy of the slots is not the device's
             self.views = HostViews::default();
             self.stale = true;
         }
-        let mut games: Vec<&(usize, Config)> = games.iter().collect();
+        let mut games: Vec<&(usize, M)> = games.iter().collect();
         games.sort_by_key(|(slot, _)| *slot);
         let mut index = vec![SKIP; self.slots.len()];
         for round in games.chunks(RESET_ROUND) {
-            let configs: Vec<Config> = round.iter().map(|(_, c)| c.clone()).collect();
+            let configs: Vec<Match> = round.iter().map(|(_, c)| c.clone().into()).collect();
             let per_page = round.len().div_ceil(self.workers);
             let slots: Vec<usize> = round.iter().map(|(k, _)| *k).collect();
             let mut at = 0;
@@ -425,12 +470,13 @@ impl GpuBatch {
     /// queued game's block is held on the host until it is used (68 KB at 11 x 11), so the
     /// caller bounds the queue. Games must be on the batch's largest board, which the device
     /// arrays need.
-    pub fn queue(&mut self, games: Vec<Config>) -> Result<(), String> {
+    pub fn queue<M: Into<Match>>(&mut self, games: Vec<M>) -> Result<(), String> {
+        let games: Vec<Match> = games.into_iter().map(Into::into).collect();
         let tiles = self.rules.caps.0;
-        if let Some(c) = games.iter().find(|c| c.size * c.size != tiles) {
+        if let Some(m) = games.iter().find(|m| m.config.size * m.config.size != tiles) {
             return Err(format!(
                 "a queued game of side {} on a batch of {tiles} tiles",
-                c.size
+                m.config.size
             ));
         }
         let (rules, workers) = (&self.rules, self.workers);
@@ -698,25 +744,15 @@ impl GpuBatch {
     /// The progression row of `slot` (made with `Outputs::progression`), as the CPU batch's.
     pub fn progression(&mut self, slot: usize) -> Result<Option<Vec<i32>>, String> {
         let x = self.device.exports();
-        self.read_slot(
-            x.progression,
-            PROGRESSION_LEN,
-            PROGRESSION_LEN,
-            slot,
-            "progression",
-        )
+        let len = progression_len(self.max_seats());
+        self.read_slot(x.progression, len, len, slot, "progression")
     }
 
     /// The scoreboard row of `slot` (made with `Outputs::scoreboard`), as the CPU batch's.
     pub fn scoreboard(&mut self, slot: usize) -> Result<Option<Vec<i64>>, String> {
         let x = self.device.exports();
-        self.read_slot(
-            x.scoreboard,
-            SCOREBOARD_LEN,
-            SCOREBOARD_LEN,
-            slot,
-            "scoreboard",
-        )
+        let len = 2 * self.max_seats();
+        self.read_slot(x.scoreboard, len, len, slot, "scoreboard")
     }
 
     /// The benchmark's on-device random policy into `actions`.
@@ -741,6 +777,33 @@ impl GpuBatch {
     pub fn winner(&self, slot: usize) -> i32 {
         assert!(!self.stale, "after device calls, sync before the host calls");
         self.slots[slot].winner
+    }
+
+    /// The slot's teams and winning team (`TeamRow::EMPTY` for a slot without a game), read
+    /// from the device on the first call after a reset or step: 32 bytes a slot and nothing
+    /// else, so a device loop can ask without a `sync`.
+    fn team_row(&mut self, slot: usize) -> Result<TeamRow, String> {
+        self.usable()?;
+        if self.views.teams.is_none() {
+            self.views.teams = Some(self.device.read_teams()?);
+        }
+        Ok(self.views.teams.as_ref().unwrap()[slot])
+    }
+
+    /// The team that has won, once the slot has ended, as `Batch::winning_team`.
+    pub fn winning_team(&mut self, slot: usize) -> Result<Option<u8>, String> {
+        let team = self.team_row(slot)?.winning_team;
+        Ok(u8::try_from(team).ok())
+    }
+
+    /// The winning team's living seats, as `Batch::winning_seats`.
+    pub fn winning_seats(&mut self, slot: usize) -> Result<Vec<i32>, String> {
+        Ok(self.team_row(slot)?.seats())
+    }
+
+    /// Each seat's team, as `Batch::team_ids`.
+    pub fn team_ids(&mut self, slot: usize) -> Result<Vec<u8>, String> {
+        Ok(self.team_row(slot)?.teams())
     }
 
     pub fn moves(&self, slot: usize) -> &[Row] {
@@ -792,7 +855,7 @@ impl GpuBatch {
         };
         if s.start.is_none() {
             s.start = Some(match origin {
-                Origin::Config(config) => Arc::new(reset::reset(
+                Origin::Config(config) => Arc::new(reset::reset_match(
                     config,
                     &self.rules.catalog,
                     &self.rules.tables,
@@ -847,6 +910,17 @@ impl GpuBatch {
         let moves = self.moves(src).to_vec();
         let config = ViewConfig::of(&game).ok_or("the source game records no conditions")?;
         let embassies = from_view::embassies(&game, &view);
+        let told;
+        let fill = match from_view::teams(&game) {
+            teams @ Some(_) if fill.teams.is_none() => {
+                told = Fill {
+                    teams,
+                    ..fill.clone()
+                };
+                &told
+            }
+            _ => fill,
+        };
         let extras = Extras {
             moves: Some(&moves),
             embassies: &embassies,
@@ -876,7 +950,8 @@ impl GpuBatch {
             }
         }
         let mut index = vec![SKIP; self.slots.len()];
-        let block = device::to_device_with(&game, self.rules.caps.0, self.rules.caps.1);
+        let block = seats_fit(seats_of(&game), self.rules.max_seats)
+            .and_then(|()| device::to_device_with(&game, self.rules.caps.0, self.rules.caps.1));
         let s = &mut self.slots[slot];
         s.moves.clear();
         s.winner = 0;

@@ -42,7 +42,7 @@ typedef struct {
     int32_t counter;
 } EfTaskView;
 typedef struct {
-    int16_t tile, explorers[5];
+    int16_t tile, explorers[EF_MAX_PLAYERS];
 } EfLighthouseView;
 typedef struct {
     int16_t seat, pad[3];
@@ -300,7 +300,7 @@ EF_FN EfResult ef_view_write_tail(const EfGame *g, const EfTables *t, int32_t vi
     }
     /* the lighthouses on board corners the viewer has explored, with their explorers in order */
     out->lighthouses_len = 0;
-    for (int k = 0; k < 4; k++) { EfLighthouseView z; z.tile = 0; for (int e = 0; e < 5; e++) z.explorers[e] = 0; out->lighthouses[k] = z; }
+    for (int k = 0; k < 4; k++) { EfLighthouseView z; z.tile = 0; for (int e = 0; e < EF_MAX_PLAYERS; e++) z.explorers[e] = 0; out->lighthouses[k] = z; }
     {
         int32_t w = g->width - 1, h = n / g->width - 1;
         const int32_t cx[4] = { w, 0, 0, w }, cy[4] = { h, 0, h, 0 };
@@ -317,7 +317,7 @@ EF_FN EfResult ef_view_write_tail(const EfGame *g, const EfTables *t, int32_t vi
             EfLighthouseView v;
             v.tile = ef_i16(i);
             int e = 0;
-            for (int q = 0; q < 5; q++) v.explorers[q] = 0;
+            for (int q = 0; q < EF_MAX_PLAYERS; q++) v.explorers[q] = 0;
             for (int q = 0; q < x->explorers_len_n; q++)
                 if (x->explorers_n[q] != EF_NATURE) v.explorers[e++] = (int16_t)x->explorers_n[q];
             out->lighthouses[out->lighthouses_len++] = v;

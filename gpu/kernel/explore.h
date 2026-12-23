@@ -211,9 +211,9 @@ EF_BIG EfResult ef_explore(EfGame *g, const EfTables *t, int32_t p, EfXy c) {
     int32_t i = ef_tile_index(g, c);
     if (i == EF_NONE || ef_explored(g, i, p)) return ef_ok();
     EfTile *tile = &ef_tiles(g)[i];
-    if (tile->explorers_len_n >= 5) return ef_short_list_full(5);
+    if (tile->explorers_len_n >= EF_MAX_PLAYERS) return ef_short_list_full(EF_MAX_PLAYERS);
     EF_PUT(tile->explorers_n[tile->explorers_len_n], p, uint8_t);
-    tile->explorers_len_n++; /* narrow: below 5, checked above */
+    tile->explorers_len_n++; /* narrow: below EF_MAX_PLAYERS, checked above */
     tile->explorers_mask_n = (uint8_t)(tile->explorers_mask_n | ef_explorer_bit(p)); /* narrow: an or of 8-bit masks */
     g->needs_routes = 1;
     EfAction score = ef_action_at(EF_A_INCREASE_SCORE, p, c);
