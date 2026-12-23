@@ -38,11 +38,27 @@ Further reading:
 
 ## Fork changes (vs. upstream)
 
-This fork (`0.4.0+m3`, based on upstream `polybots-dev/polybots-engine` `0.4.0`) adds
-in-memory search primitives, fog-of-war shadow-game construction, and configurable GPU
-legal-move capacity so tree search and multi-world lookahead run directly inside `Batch` on
-CPU and CUDA:
+This fork (`0.4.0+m3`, branch `m3-0.4.0-routes`, based on upstream `polybots-dev/polybots-engine`
+`0.4.0`) adds **warp-parallel CUDA throughput optimizations**, in-memory search primitives,
+fog-of-war shadow-game construction, and configurable GPU legal-move capacity so fast RL
+rollouts, tree search, and multi-world lookahead run directly inside `Batch` on CPU and CUDA:
 
+- **Warp-parallel GPU trade-route rebuild, connected cities & unit collection (`gpu/kernel/advance_warp.h`, `routes.h`, `step.h`, `device.cu`):**
+  - Replaces pairwise A\* searches between every pair of routers (cities/ports) with **one
+    single-source distance map per router**, reused across all its destination pairs, and
+    parallelizes route rebuilds, connected-city checks, and unit collection across all 32 lanes
+    of a warp.
+  - Cuts 1,024-game mature GPU step time on an RTX 4070 from **146 ms to 6.5 ms** on `16 x 16`
+    (**~22x faster**), **27.7 ms to 3.7 ms** on `11 x 11`, and **347 ms to 19 ms** on `20 x 20`.
+  - Bit-exact rules parity verified against CPU across 24,000 route boards, all 82 CUDA lockstep
+    tests, and 354 recorded games (370,000+ decisions).
+- **Warp-parallel GPU outputs, fog views & legal-move menus (`gpu/kernel/outputs.h`, `view.h`, `menu.h`, `movement.h`, `combat.h`, `device.cu`):**
+  - Parallelizes observation encoding, fog-of-war views, optional outputs (including upstream
+    `0.4.0`'s `scoreboard`), and legal-move menu generation across the 32 lanes of a warp instead
+    of serializing one thread per game.
+- **512-row GPU menus & bounded route replay (`gpu/kernel/state.h`, `routes.h`, `gpu/src/state.rs`):**
+  - Raises per-game GPU legal-move menu headroom and bounds route-replay work on dense late-game
+    boards.
 - **CPU & GPU search primitives (`copy_slots`, `clone_slot`, `snapshot`, `restore`, `load_state`):**
   - Branch and roll back game slots directly in memory (keeping copies and snapshots entirely in
     device memory on the CUDA backend without host round-trips).
