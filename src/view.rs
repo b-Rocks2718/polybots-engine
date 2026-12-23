@@ -3,6 +3,7 @@
 //! and it reads nothing from a tile the viewer has not explored except the ruin hint its
 //! tribe ability grants. No scaling, no buckets, no display names.
 
+use crate::inline::MAX_PLAYERS;
 use crate::state::{Game, PEACE};
 use crate::tables::Tables;
 
@@ -74,7 +75,7 @@ pub struct LighthouseView {
     pub tile: i16,
     /// the seats that have explored it, in the order they did (the game draws it); 0 past
     /// the end
-    pub explorers: [i16; 5],
+    pub explorers: [i16; MAX_PLAYERS],
 }
 
 /// The view of one player. `tiles` is plane-major: plane `p` is
@@ -300,7 +301,7 @@ fn write_with(
         if !lighthouse || !x.explorers.contains(&viewer) {
             continue;
         }
-        let mut explorers = [0; 5];
+        let mut explorers = [0; MAX_PLAYERS];
         let seats = x.explorers.iter().filter(|&&p| p != NATURE);
         for (slot, &p) in explorers.iter_mut().zip(seats) {
             *slot = p as i16;

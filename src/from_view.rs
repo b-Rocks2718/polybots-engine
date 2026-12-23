@@ -60,7 +60,7 @@ const POISONED: i64 = 1;
 const DECOMPOSING: i32 = 0;
 
 /// The match conditions a seat is told: the board, the map type and mode, every seat's tribe
-/// (seat `k + 1` has `tribes[k]`; two to four seats), and the decision limit.
+/// (seat `k + 1` has `tribes[k]`; two to six seats), and the decision limit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewConfig {
     /// board side (the board is square)
@@ -89,6 +89,11 @@ impl ViewConfig {
             action_limit: u32::try_from(c["action_limit"].as_u64()?).ok()?,
         })
     }
+}
+
+/// The teams `game` was started with, as `Fill::teams` takes them (None without teams).
+pub fn teams(game: &Game) -> Option<Vec<i32>> {
+    serde_json::from_value(game.start_config().get("teams")?.clone()).ok()
 }
 
 /// The embassy rows `Extras::embassies` takes, as the viewer of `view` is shown them in `game`
@@ -193,6 +198,9 @@ pub struct Fill {
     /// whose original capital is not in sight (nor in `tiles`) has its start tile put on an
     /// unowned, unexplored tile, which is left as it is.
     pub dead: Vec<i32>,
+    /// Each seat's team (`reset::Match::teams`), which every seat of a team game is told and the
+    /// view does not carry. Default: every seat for itself.
+    pub teams: Option<Vec<i32>>,
     /// Decisions taken so far in the game (the batch's truncation counter). Default 0.
     pub decisions: Option<u64>,
 }
@@ -263,7 +271,7 @@ fn build(
         tribes: config.tribes.clone(),
         action_limit: config.action_limit,
     };
-    let (mut g, _) = reset::skeleton(&template, catalog, t)?;
+    let (mut g, _) = reset::skeleton(&template, fill.teams.as_deref(), catalog, t)?;
     if i32::from(view.rules) != g.fixed.version || i64::from(view.mode) != g.fixed.rules_mode {
         return Err("the view's rules or mode are not the configuration's".into());
     }

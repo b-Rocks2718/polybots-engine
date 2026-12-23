@@ -145,13 +145,28 @@ fn grow(
     Ok(())
 }
 
+/// The team every entry of `teams` names; None when they differ or there is none.
+fn the_one(mut teams: impl Iterator<Item = u8>) -> Option<u8> {
+    let first = teams.next()?;
+    teams.all(|x| x == first).then_some(first)
+}
+
 /// The winner: (rank-first player, whether the game is complete); refreshes every
-/// player's capital_count_cache
+/// player's capital_count_cache.
+///
+/// In a team game (`Game::teams_in_use`) it is also complete as soon as one team is left (every
+/// seat still alive is on it), in any mode, and where capitals win the game, once the seats of
+/// one team hold every capital between them. The player selected is then the first of that
+/// team's living seats in the ranking. Teams change nothing else: no rule of combat, movement,
+/// vision or diplomacy reads them.
 pub fn winner(g: &mut Game) -> Result<(i32, bool), String> {
     let rules = g.fixed.clone();
     let playable = g.players.iter().filter(|p| p.action.id != 255).count();
-    if !(2..=4).contains(&playable) || g.players.len() > 5 || rules.rules_mode == 7 {
-        return Err("winner check outside 2-4 players or in Tutorial".into());
+    if !crate::inline::seats_admitted(playable)
+        || g.players.len() > crate::inline::MAX_PLAYERS
+        || rules.rules_mode == 7
+    {
+        return Err("winner check outside 2-6 players or in Tutorial".into());
     }
     let (mode, game_type) = (rules.rules_mode, rules.game_type);
     let starts: Seats<i32> = g
@@ -223,7 +238,8 @@ pub fn winner(g: &mut Game) -> Result<(i32, bool), String> {
         }
     }
     // eliminated players (membership: wiped), latest elimination first by
-    // (the resignation index when there is one, else the wipe index); a swap network up to 3 entries
+    // (the resignation index when there is one, else the wipe index); the same small sort: a
+    // swap network for 2 or 3 entries, insertion above
     let wiped = |k: usize| {
         let r = &g.players[k];
         if r.resigned_at_command >= 0 {
@@ -232,13 +248,19 @@ pub fn winner(g: &mut Game) -> Result<(i32, bool), String> {
             r.wiped_at_command
         }
     };
-    if eliminated.len() > 3 {
-        return Err("ranking more than three eliminated players not implemented".into());
-    }
     let pairs: &[(usize, usize)] = match eliminated.len() {
         2 => &[(0, 1)],
         3 => &[(0, 1), (0, 2), (1, 2)],
-        _ => &[],
+        n => {
+            for i in 1..n {
+                let mut j = i;
+                while j > 0 && wiped(eliminated[j]) > wiped(eliminated[j - 1]) {
+                    eliminated.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
+            &[]
+        }
     };
     for &(a, b) in pairs {
         if wiped(eliminated[a]) < wiped(eliminated[b]) {
@@ -248,13 +270,34 @@ pub fn winner(g: &mut Game) -> Result<(i32, bool), String> {
     for &k in eliminated.iter().chain(&nature) {
         active.push(k);
     }
-    let selected = active[0];
+    let mut selected = active[0];
     let mut real = 0;
     let mut alive_count = 0;
-    for &p in ids.iter().filter(|&&p| p != 255) {
-        let a = alive(g, p)?;
+    let mut living: Seats<bool> = Seats::new();
+    for (k, &p) in ids.iter().enumerate() {
+        let a = p != 255 && alive(g, p)?;
+        living.push(a);
         alive_count += i32::from(a);
-        real += i32::from(a && !g.player(p).unwrap().auto_play);
+        real += i32::from(a && !g.players[k].auto_play);
+    }
+    // the team that has won, if the game has teams and one has: (last standing, all capitals)
+    let (mut standing, mut holding) = (false, false);
+    if g.teams_in_use() {
+        let teams = &rules.teams;
+        let left = the_one((0..ids.len()).filter(|&k| living[k]).map(|k| teams[k]));
+        // whose hand each seat's original capital is in (no team for nobody's)
+        let held = |k: usize| ids.iter().position(|&p| p != 255 && p == starts[k]);
+        let seats = || (0..ids.len()).filter(|&k| ids[k] != 255);
+        let capitals = seats()
+            .all(|k| held(k).is_some())
+            .then(|| the_one(seats().filter_map(held).map(|h| teams[h])))
+            .flatten();
+        standing = left.is_some();
+        holding = rules.win_by_capital && rules.turn_limit <= 0 && capitals.is_some();
+        if let Some(team) = left.or(capitals.filter(|_| holding)) {
+            let first = active.iter().find(|&&k| living[k] && teams[k] == team);
+            selected = *first.unwrap_or(&selected);
+        }
     }
     let (turn_limit, score_limit) = (rules.turn_limit, rules.score_limit);
     #[allow(clippy::if_same_then_else)] // one branch per way a game ends, in the rules' order
@@ -262,9 +305,13 @@ pub fn winner(g: &mut Game) -> Result<(i32, bool), String> {
         true
     } else if rules.win_by_extermination && alive_count == 1 {
         true
+    } else if standing {
+        true
     } else if turn_limit > 0 {
         i64::from(g.current_turn) >= turn_limit
-    } else if rules.win_by_capital && capitals(ids[selected]) == g.players.len() as i64 - 1 {
+    } else if rules.win_by_capital
+        && (holding || capitals(ids[selected]) == g.players.len() as i64 - 1)
+    {
         true
     } else {
         score_limit > 0 && g.players[selected].score >= score_limit

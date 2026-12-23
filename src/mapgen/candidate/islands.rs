@@ -108,8 +108,8 @@ impl Candidate<'_> {
     /// capitals.
     fn island_villages(&mut self, settings: &MapGeneratorSettings) -> Result<usize, String> {
         let players = self.players().len();
-        if !(2..=4).contains(&players) {
-            return Err("island map generation supports 2 to 4 players".into());
+        if !crate::inline::seats_admitted(players) {
+            return Err("island map generation supports 2 to 6 players".into());
         }
         let (width, h) = (self.side(), height(self.g) as u16);
         let mut noise = self

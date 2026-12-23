@@ -1,7 +1,7 @@
 //! A new game built from scratch: the roster
 //! with its colours and names, the chosen map, the starting units, the StartMatch command and
-//! the first viewer memory. Scope: rules 123 and 124, pass-and-play, 2 to 4 seats of given
-//! tribes.
+//! the first viewer memory. Scope: rules 123 and 124, pass-and-play, 2 to 6 seats of given
+//! tribes, each for itself or on teams (`Match::teams`).
 use crate::action::Action;
 use crate::mapgen::{select, MapGeneratorSettings};
 use crate::random::SystemRandom;
@@ -23,6 +23,26 @@ pub struct Config {
     /// one tribe id per seat
     pub tribes: Vec<i32>,
     pub action_limit: u32,
+}
+
+/// A `Config` and, for a team game, each seat's team. A `Config` alone is a game without teams.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Match {
+    pub config: Config,
+    /// One team id per seat, 0 up to the number of seats less one, at least two teams
+    /// (`state::check_teams`): `[0, 0, 1, 1]` is two against two. None: every seat for itself.
+    /// Teams change only who wins (`turns::winner`); allies who want peace make it as any two
+    /// players do.
+    pub teams: Option<Vec<i32>>,
+}
+
+impl From<Config> for Match {
+    fn from(config: Config) -> Match {
+        Match {
+            config,
+            teams: None,
+        }
+    }
 }
 
 /// Nano: this engine's own board side below the game's smallest.
@@ -287,7 +307,17 @@ pub(crate) fn start_match(g: &mut Game, t: &Tables, out: &mut Vec<Action>) -> Re
 /// in the engine's own format, which the state names with their SHA-256 (`rules`), so states
 /// stay small and need no copy of the file in each.
 pub fn reset(config: &Config, rules: &str, t: &Tables) -> Result<Game, String> {
-    let (mut g, mut map_random) = skeleton(config, rules, t)?;
+    start(config, None, rules, t)
+}
+
+/// `reset` of a match, with its teams if it has them. The teams change nothing of the start: the
+/// map, the seats and the random streams are those of the same `Config` without teams.
+pub fn reset_match(m: &Match, rules: &str, t: &Tables) -> Result<Game, String> {
+    start(&m.config, m.teams.as_deref(), rules, t)
+}
+
+fn start(config: &Config, teams: Option<&[i32]>, rules: &str, t: &Tables) -> Result<Game, String> {
+    let (mut g, mut map_random) = skeleton(config, teams, rules, t)?;
     let settings = MapGeneratorSettings::from_preset(config.map);
     // no west-placement request: the environment's settings never name a preferred player
     select::select(&mut g, t, &settings, None, || map_random.next())?;
@@ -305,6 +335,7 @@ pub fn reset(config: &Config, rules: &str, t: &Tables) -> Result<Game, String> {
 /// as `reset` goes on to read it. No map, no starting units, the match not started.
 pub(crate) fn skeleton(
     config: &Config,
+    teams: Option<&[i32]>,
     rules: &str,
     t: &Tables,
 ) -> Result<(Game, SystemRandom), String> {
@@ -314,7 +345,7 @@ pub(crate) fn skeleton(
     if ![123, 124].contains(&config.rules) {
         return Err("reset for rules other than 123 and 124 not implemented".into());
     }
-    if !(2..=4).contains(&config.tribes.len())
+    if !crate::inline::seats_admitted(config.tribes.len())
         || !side_admitted(config.size)
         || !(1..=10_000).contains(&config.action_limit)
         || config.tribes.iter().any(|t| !(2..=17).contains(t))
@@ -324,6 +355,9 @@ pub(crate) fn skeleton(
     }
     if ![GLORY, PERFECTION, DOMINATION, MIGHT].contains(&config.mode) {
         return Err("game mode outside scope".into());
+    }
+    if let Some(teams) = teams {
+        crate::state::check_teams(teams, config.tribes.len())?;
     }
     let mut map_random = SystemRandom::new(config.seed);
     let mut names = SystemRandom::new(31);
@@ -392,6 +426,10 @@ pub(crate) fn skeleton(
         "history": {},
     });
     let mut checkpoint = checkpoint;
+    // (a game without teams says nothing of them: its state is the one it always was)
+    if let Some(teams) = teams {
+        checkpoint["config"]["teams"] = json!(teams);
+    }
     // the last key of `game`, where the game writes its catalog
     let Source::Own { name, sha256 } = t.source();
     checkpoint["game"]["rules"] = json!({"name": name, "sha256": sha256});

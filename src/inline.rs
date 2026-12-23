@@ -134,8 +134,18 @@ impl<'de, T: Copy + Default + Deserialize<'de>, const N: usize> Deserialize<'de>
     }
 }
 
-/// A list with at most one entry per player: up to four seats and Nature.
-pub type Seats<T> = Inline<T, 5>;
+/// The most seats a game has.
+pub const MAX_SEATS: usize = 6;
+/// The most players a game holds: its seats and Nature.
+pub const MAX_PLAYERS: usize = MAX_SEATS + 1;
+
+/// Whether a game may have this many seats: two to six.
+pub fn seats_admitted(seats: usize) -> bool {
+    (2..=MAX_SEATS).contains(&seats)
+}
+
+/// A list with at most one entry per player: up to six seats and Nature.
+pub type Seats<T> = Inline<T, MAX_PLAYERS>;
 
 /// How many times each id below `N` was added. Written as a list sorted by id.
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1118,9 +1118,9 @@ struct Search {
 }
 
 /// The kept searches index pairs of players in one 64-bit word; a game with more players
-/// (out of scope: two to four seats and Nature) keeps nothing and runs every search in full.
+/// (out of scope: two to six seats and Nature) keeps nothing and runs every search in full.
 fn keeps(g: &Game) -> bool {
-    g.players.len() <= 7
+    g.players.len() <= crate::inline::MAX_PLAYERS
 }
 
 fn bit(set: &[u64], i: usize) -> bool {

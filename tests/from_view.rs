@@ -840,7 +840,7 @@ fn malformed_view_and_fill_return_err_not_panic() {
     let mut bad = v.clone();
     bad.lighthouses.push(view::LighthouseView {
         tile: -1,
-        explorers: [1, 0, 0, 0, 0],
+        explorers: [1, 0, 0, 0, 0, 0, 0],
     });
     assert!(Game::from_view(&bad, &vc, &Extras::default(), &Fill::default(), CATALOG, &t).is_err());
 

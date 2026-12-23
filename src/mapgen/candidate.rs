@@ -534,8 +534,8 @@ impl Candidate<'_> {
     /// Adds the climates for a fresh noise map
     fn climates(&mut self, settings: &MapGeneratorSettings) -> Result<(), String> {
         let count = self.g.players.len() - 1;
-        if !(2..=4).contains(&count) {
-            return Err("map setup supports 2 to 4 players".into());
+        if !crate::inline::seats_admitted(count) {
+            return Err("map setup supports 2 to 6 players".into());
         }
         // island continents the board still refers to are kept, after the climate ones
         let mut referenced = vec![false; self.continents.len()];

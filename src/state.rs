@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::inline::{Counts, Inline};
+use crate::inline::{Counts, Inline, Seats};
 
 /// An `Option` field that must be present (null allowed);
 /// serde would otherwise read a missing key as `None`.
@@ -81,8 +81,8 @@ pub struct Tile {
     pub owner: i32,
     pub capital_of: i32,
     /// player ids in the order they explored the tile (a lighthouse shows the order); the
-    /// capacity is four seats and Nature
-    pub explorers: Inline<i32, 5>,
+    /// capacity is six seats and Nature
+    pub explorers: Seats<i32>,
     pub ruling_city: Xy,
     #[serde(deserialize_with = "required")]
     pub improvement: Option<Improvement>,
@@ -227,14 +227,14 @@ pub struct Player {
     pub action: PlayerAction,
     pub tribe: i32,
     pub available_tech: Inline<i32, 56>,
-    /// capacity: four seats and Nature, as for the lists below
-    pub known_players: Inline<i32, 5>,
+    /// capacity: six seats and Nature, as for the lists below
+    pub known_players: Seats<i32>,
     pub score: i64,
     pub cities: i32,
     pub kills: i32,
     pub casualties: i32,
     /// diplomacy toward each other player, in the game's insertion order (never toward player 0)
-    pub relations: Inline<(i32, Relation), 5>,
+    pub relations: Seats<(i32, Relation)>,
     /// the game's lazily refreshed copy of `available_tech` (null before its first use)
     #[serde(deserialize_with = "required")]
     pub unlocked_tech_cache: Option<Inline<i32, 56>>,
@@ -245,7 +245,7 @@ pub struct Player {
     pub resigned_at_command: i64,
     pub wiped_at_command: i64,
     /// at most one peace request from each other player
-    pub messages: Inline<Message, 5>,
+    pub messages: Seats<Message>,
     /// monuments built, in the order built (the order is only displayed)
     pub built_unique_improvements: Inline<i32, 8>,
     pub block_train_units: bool,
@@ -417,6 +417,9 @@ pub struct Fixed {
     pub naming_case: String,
     /// seats in the match configuration
     pub seats: usize,
+    /// the team of each player, in `Game::players` order: without teams each its own, its
+    /// index. The winner check alone reads it (`turns::winner`)
+    pub teams: Seats<u8>,
     pub action_limit: u64,
     /// the checkpoint with every typed part taken out (the catalog, configuration and
     /// settings as given); written back on export and read by no rule
@@ -454,6 +457,47 @@ fn typed<T: serde::de::DeserializeOwned>(v: Value, what: &str) -> Result<T, Stri
 }
 
 const MANGROVE: i32 = 8;
+const NATURE: i32 = 255;
+
+/// Whether `teams` can be the teams of a game of `seats` seats: one id per seat, each below the
+/// number of seats, and at least two teams.
+pub fn check_teams(teams: &[i32], seats: usize) -> Result<(), String> {
+    if teams.len() != seats {
+        return Err(format!("{} team ids for {seats} seats", teams.len()));
+    }
+    if let Some(t) = teams.iter().find(|&&t| t < 0 || t >= seats as i32) {
+        return Err(format!("team id {t} is outside 0 to {}", seats - 1));
+    }
+    if teams.iter().all(|t| *t == teams[0]) {
+        return Err("every seat is on one team: a game needs two".into());
+    }
+    Ok(())
+}
+
+/// Each player's team from a checkpoint's `config.teams` (one id per seat, in seat order; Nature
+/// gets the one after them), or its own index where the checkpoint has none.
+fn teams_of(given: &Value, players: &[Player]) -> Result<Seats<u8>, String> {
+    if players.len() > crate::inline::MAX_PLAYERS {
+        return Err(format!(
+            "{} players are more than a game holds",
+            players.len()
+        ));
+    }
+    if given.is_null() {
+        return Ok((0..players.len() as u8).collect());
+    }
+    let given: Vec<i32> = typed(given.clone(), "teams")?;
+    let seats = players.iter().filter(|p| p.action.id != NATURE).count();
+    check_teams(&given, seats)?;
+    let mut next = given.iter();
+    Ok(players
+        .iter()
+        .map(|p| match p.action.id {
+            NATURE => seats as u8,
+            _ => next.next().map_or(0, |&t| t as u8),
+        })
+        .collect())
+}
 
 impl Game {
     /// Whether the rules record achievement events (kill streaks, the last violent action):
@@ -584,9 +628,11 @@ impl Game {
                 action_limit: rest["config"]["action_limit"]
                     .as_u64()
                     .ok_or("checkpoint has no action limit")?,
+                teams: Seats::new(),
                 rest: Value::Null,
             }
         };
+        let teams = teams_of(&rest["config"]["teams"], &players)?;
         let triggers: Vec<Trigger> = typed(
             take(&mut rest, &["game", "state", "pending_triggers", "entries"])?,
             "pending triggers",
@@ -635,7 +681,11 @@ impl Game {
             memory: Arc::new(Memory { sightings, history }),
             seeds,
             naming_seeds,
-            fixed: Arc::new(Fixed { rest, ..fixed }),
+            fixed: Arc::new(Fixed {
+                rest,
+                teams,
+                ..fixed
+            }),
             side: Arc::new(side),
         })
     }
@@ -645,6 +695,31 @@ impl Game {
         self.fixed.rest["game"]["state"]["game_skin"]["skin"]
             .as_i64()
             .unwrap_or(0) as i32
+    }
+
+    /// Whether two seats share a team. Without, every seat plays for itself.
+    pub fn teams_in_use(&self) -> bool {
+        let teams = &self.fixed.teams;
+        (1..teams.len()).any(|k| teams[..k].contains(&teams[k]))
+    }
+
+    /// The team of the seat `id`, None for one the game does not have.
+    pub fn team_of(&self, id: i32) -> Option<u8> {
+        let k = self.players.iter().position(|p| p.action.id == id)?;
+        self.fixed.teams.get(k).copied()
+    }
+
+    /// The seats of `team` still alive, in seat order: the winning team's survivors once a game
+    /// has ended.
+    pub fn living_of(&self, team: u8) -> Result<Seats<i32>, String> {
+        let mut out = Seats::new();
+        for (p, &t) in self.players.iter().zip(&self.fixed.teams) {
+            let id = p.action.id;
+            if t == team && id != NATURE && crate::menu::alive(self, id)? {
+                out.push(id);
+            }
+        }
+        Ok(out)
     }
 
     /// The SHA-256 of the rule file the state names (`game.rules.sha256`, written by `reset`

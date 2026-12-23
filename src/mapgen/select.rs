@@ -87,7 +87,7 @@ pub fn inequality(g: &Game) -> Result<f32, String> {
         return Err("fairness requires a square board".into());
     }
     let seats = g.players.iter().take_while(|p| p.action.id != 255).count();
-    if !(2..=4).contains(&seats) {
+    if !crate::inline::seats_admitted(seats) {
         return Err("invalid fairness player count".into());
     }
     let mut starts = Vec::new();

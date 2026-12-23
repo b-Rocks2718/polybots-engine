@@ -112,7 +112,7 @@ pub fn index_for_probability(
 
 impl MapGenerationContext {
     /// Capital positions. count may reach 7 for internal
-    /// continent seed selection, independently of the2–4 actual player scope.
+    /// continent seed selection, independently of the game's own two to six players.
     /// No placement-setting reassignment is performed by this
     pub fn capital_positions(&mut self, width: u16, count: u8) -> Result<Vec<i32>, PlacementError> {
         if width == 0 {
@@ -322,7 +322,7 @@ impl MapGenerationContext {
         if width == 0 || height == 0 {
             return Err(PlacementError::InvalidDimensions);
         }
-        if !(2..=4).contains(&capitals.len()) {
+        if !crate::inline::seats_admitted(capitals.len()) {
             return Err(PlacementError::InvalidCapitalCount);
         }
         if count < 0 {
@@ -501,7 +501,7 @@ impl MapGenerationContext {
         settings: &super::MapGeneratorSettings,
         resolved_preferred_player: Option<usize>,
     ) -> Result<NoisePlacementSites, PlacementError> {
-        if !(2..=4).contains(&players) {
+        if !crate::inline::seats_admitted(usize::from(players)) {
             return Err(PlacementError::InvalidCapitalCount);
         }
         let mut capitals = self.capital_positions(width, players)?;

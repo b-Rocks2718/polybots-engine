@@ -208,17 +208,14 @@ impl MapGenerationContext {
     }
 }
 
-/// The minimum capital distance and the domain size divide by ceil(sqrt(players)).
-/// In the supported2–4-player scope this divisor is exactly2.
-pub fn domain_size(width: u16, players: u8) -> Result<i32, MapGenerationError> {
-    if !(2..=4).contains(&players) {
+/// The minimum capital distance divides the board by ceil(sqrt(players)): 2 for two to four
+/// players, 3 for five or six.
+pub fn min_capital_distance(width: u16, players: u8) -> Result<i32, MapGenerationError> {
+    if !crate::inline::seats_admitted(usize::from(players)) {
         return Err(MapGenerationError::UnsupportedPlayerCount);
     }
-    Ok(i32::from(width) / 2)
-}
-pub fn min_capital_distance(width: u16, players: u8) -> Result<i32, MapGenerationError> {
-    domain_size(width, players)?;
-    Ok(3 + i32::from((i32::from(width) - 1) / 2 > 4))
+    let divisor = f64::from(players).sqrt().ceil() as i32;
+    Ok(3 + i32::from((i32::from(width) - 1) / divisor > 4))
 }
 
 /// The noise smoothing: each iteration reads the

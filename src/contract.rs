@@ -314,7 +314,7 @@ pub fn projection(checkpoint: &Value) -> Result<Value, String> {
         h => h["seed"].clone(),
     };
     let settings = &state["settings"];
-    Ok(json!({
+    let mut out = json!({
         "tiles": out_tiles,
         "players": players,
         "current_turn": state["current_turn"],
@@ -340,7 +340,12 @@ pub fn projection(checkpoint: &Value) -> Result<Value, String> {
         "tribes": checkpoint["config"]["tribes"],
         "action_limit": checkpoint["config"]["action_limit"],
         "decisions": checkpoint["decisions"],
-    }))
+    });
+    // only a team game names its teams
+    if let Some(teams) = checkpoint["config"].get("teams") {
+        out["teams"] = teams.clone();
+    }
+    Ok(out)
 }
 
 /// The behaviour contract's verdict on two checkpoints: None when their projections are
