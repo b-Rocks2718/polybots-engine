@@ -166,7 +166,10 @@ pub fn twin_progression_of(
 ) -> Result<Vec<i32>, String> {
     let len = progression_len(seats);
     // SAFETY: arithmetic only
-    assert_eq!(unsafe { ef_twin_progression_len(seats as i32) } as usize, len);
+    assert_eq!(
+        unsafe { ef_twin_progression_len(seats as i32) } as usize,
+        len
+    );
     let mut view = Views::new(1, g.tile_cap);
     let mut out = vec![0i32; len];
     let mut arg = 0;
@@ -203,11 +206,15 @@ pub fn twin_scoreboard_of(
 ) -> Result<Vec<i64>, String> {
     let len = 2 * seats;
     // SAFETY: arithmetic only
-    assert_eq!(unsafe { ef_twin_scoreboard_len(seats as i32) } as usize, len);
+    assert_eq!(
+        unsafe { ef_twin_scoreboard_len(seats as i32) } as usize,
+        len
+    );
     let mut out = vec![0i64; len];
     let mut arg = 0;
     // SAFETY: a whole block and one row of `len` i64s.
-    let code = unsafe { ef_twin_scoreboard(g.as_ptr(), viewer, seats as i32, out.as_mut_ptr(), &mut arg) };
+    let code =
+        unsafe { ef_twin_scoreboard(g.as_ptr(), viewer, seats as i32, out.as_mut_ptr(), &mut arg) };
     if code != 0 {
         return Err(t.error_text(code, arg));
     }

@@ -1189,7 +1189,8 @@ fn player_from(p: &EfPlayer) -> Result<Player, String> {
         conversions: (t.has_conversions != 0).then_some(t.conversions),
         explored_tiles: (t.has_explored_tiles != 0).then_some(t.explored_tiles),
     })?;
-    let relation_ids: Inline<i32, MAX_PLAYERS> = short(p.relations_len, &p.relation_ids, "relations", |v| v)?;
+    let relation_ids: Inline<i32, MAX_PLAYERS> =
+        short(p.relations_len, &p.relation_ids, "relations", |v| v)?;
     let mut relations = Inline::new();
     for (i, &id) in relation_ids.iter().enumerate() {
         let r = &p.relations[i];
@@ -1206,7 +1207,8 @@ fn player_from(p: &EfPlayer) -> Result<Player, String> {
             },
         ));
     }
-    let senders: Inline<i32, MAX_PLAYERS> = short(p.messages_len, &p.message_senders, "messages", |v| v)?;
+    let senders: Inline<i32, MAX_PLAYERS> =
+        short(p.messages_len, &p.message_senders, "messages", |v| v)?;
     let mut messages = Inline::new();
     for (i, &sender) in senders.iter().enumerate() {
         messages.push(Message {
