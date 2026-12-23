@@ -125,6 +125,26 @@ EF_FN EfResult ef_can_retaliate(const EfGame *g, const EfTables *t, const EfUnit
     if (e) return ef_ok();
     const EfUnitData *d = ef_unit_data(t, defender->kind_n);
     if (!d) return ef_err(EF_ERR_UNKNOWN_UNIT_KIND, 0);
+    /* O(1) fast path for standard units with range <= EF_ATTACK_RANGE (box <= 48 tiles, cannot overflow EfTargets). */
+    if (defender->leader == 0 && d->range >= 0 && d->range <= EF_ATTACK_RANGE) {
+        int capturer, convert, drench;
+        EF_TRY(ef_kind_has(t, defender->kind_n, EF_AB_INFILTRATE, &capturer));
+        EF_TRY(ef_kind_has(t, defender->kind_n, EF_AB_CONVERT, &convert));
+        if (ef_wmul(d->attack, 10) == 0 && !convert && !capturer) return ef_ok();
+        EF_TRY(ef_kind_has(t, defender->kind_n, EF_AB_DRENCH, &drench));
+        if (!capturer && !drench) {
+            EfXy dc = defender->coordinates, ac = attacker->coordinates;
+            int32_t dx = ac.x - dc.x, dy = ac.y - dc.y;
+            if ((dx != 0 || dy != 0) && dx >= -d->range && dx <= d->range && dy >= -d->range && dy <= d->range) {
+                const EfTile *tile = ef_tile_c(g, ac);
+                if (tile && ef_tile_explored(tile, defender->owner_n)) {
+                    const EfUnit *target = ef_visible_unit(g, tile, defender->owner_n);
+                    if (target && target->owner_n != defender->owner_n) *out = 1;
+                }
+            }
+            return ef_ok();
+        }
+    }
     EfTargets targets;
     EF_TRY(ef_attack_options(g, t, defender, d->range, 1, &targets));
     for (int k = 0; k < targets.len; k++)

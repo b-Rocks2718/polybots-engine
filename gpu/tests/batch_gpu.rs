@@ -179,7 +179,7 @@ fn a_slot_whose_block_failed_its_check_is_not_stepped() {
     let caps = (block.tile_cap, block.unit_cap);
     let mut d = engine_fast_gpu::device::DeviceBatch::new(1, caps, &flat).unwrap();
     d.upload(0, &block).unwrap();
-    d.run_slots(&[0], 32).unwrap();
+    d.run_slots(&[0]).unwrap();
     let out = d.read_slots().unwrap();
     assert!(out.results[0].code != 0);
     assert!(flat

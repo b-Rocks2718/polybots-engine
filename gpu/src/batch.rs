@@ -147,7 +147,7 @@ impl GpuBatch {
     fn run(&mut self, index: &[i32]) -> Result<(), String> {
         self.sync()?;
         self.views = HostViews::default();
-        self.device.run_slots(index, THREADS)?;
+        self.device.run_slots(index)?;
         self.take_in(index)
     }
 
@@ -352,7 +352,7 @@ impl GpuBatch {
         if read_host {
             self.run(&index)
         } else {
-            self.device.run_slots(&index, THREADS)
+            self.device.run_slots(&index)
         }
     }
 
@@ -443,7 +443,7 @@ impl GpuBatch {
         // an error here is the device's (a failed copy) or a bank worker's panic: the slots
         // may be part placed, so the batch stops (`broken`)
         placed?;
-        self.device.run_slots(&index, THREADS)?;
+        self.device.run_slots(&index)?;
         Ok(finished[..n].to_vec())
     }
 
@@ -520,7 +520,7 @@ impl GpuBatch {
     /// `sync`.
     pub fn step_device(&mut self, actions: u64, bytes: u64) -> Result<[u32; 2], String> {
         self.begin_step()?;
-        self.device.step_device(actions, bytes, THREADS)
+        self.device.step_device(actions, bytes)
     }
 
     /// `step_device` without waiting, so the host and other streams (a policy acting on
@@ -532,7 +532,7 @@ impl GpuBatch {
     /// policy left on PyTorch's default stream, a synchronous copy) waits for it, and it for them.
     pub fn step_launch(&mut self, actions: u64, bytes: u64) -> Result<(), String> {
         self.begin_step()?;
-        self.device.step_launch(actions, bytes, THREADS)?;
+        self.device.step_launch(actions, bytes)?;
         self.in_flight = true;
         Ok(())
     }

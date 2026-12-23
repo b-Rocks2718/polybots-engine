@@ -27,9 +27,10 @@
 #define EF_MAX_TASKS 10
 #define EF_MAX_TRIGGERS 8
 #define EF_NAMING_SEEDS 1024
-/* queued actions, kept between decisions and used as the stack inside a step (at most 70 in
- * 5 900 measured games) */
-#define EF_MAX_ACTIONS 128
+/* queued actions, kept between decisions and used as the stack inside a step. Late Cymanti turns
+ * go deepest: of 15.2 million random decisions at sides 8 to 30, 3 428 needed more than 128
+ * entries, 884 more than 256 and 87 more than these 512; the deepest took 1 090 */
+#define EF_MAX_ACTIONS 512
 #define EF_NONE (-1)
 /* unit slots go in int16 fields (tile.unit_n) */
 #ifdef __cplusplus

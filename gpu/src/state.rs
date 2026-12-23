@@ -30,7 +30,7 @@ pub const MAX_TECH: usize = 56;
 pub const MAX_TASKS: usize = 10;
 pub const MAX_TRIGGERS: usize = 8;
 pub const NAMING_SEEDS: usize = 1024;
-pub const MAX_ACTIONS: usize = 128;
+pub const MAX_ACTIONS: usize = 512;
 pub const NONE: i32 = -1;
 
 #[repr(C)]

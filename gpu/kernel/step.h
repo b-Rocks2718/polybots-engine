@@ -953,26 +953,53 @@ EF_BIG EfResult ef_execute_action(EfGame *g, const EfTables *t, const EfAction *
     }
 }
 
-/* step.rs submit: count the command and run the command manager until it is idle or a
- * pending choice stops it; g->actions is the stack (newest last) */
-EF_FN EfResult ef_submit(EfGame *g, const EfTables *t, int32_t player, const EfCommand *command) {
+/* a command under way */
+typedef struct {
+    EfCommand command;
+    int64_t history;
+    int32_t player, waiting;     /* waiting: the command itself has not run yet */
+} EfSubmit;
+
+EF_FN void ef_submit_start(EfGame *g, int32_t player, const EfCommand *command, EfSubmit *s) {
     g->commands += 1;
-    int64_t history = (int64_t)g->commands;
-    int command_left = 1;
+    s->command = *command;
+    s->history = (int64_t)g->commands;
+    s->player = player;
+    s->waiting = 1;
+}
+
+/* Run the command manager until it is idle or a pending choice stops it; g->actions is the stack (newest last).
+ * With `shared` (the device's step, advance_warp.h ef_advance_warp) it also stops at an action that takes a whole warp's
+ * threads, handed over in *shared with *stop = 1: the caller runs it and calls again. */
+EF_FN EfResult ef_submit_run(EfGame *g, const EfTables *t, EfSubmit *s, EfAction *shared, int *stop) {
     for (;;) {
         if (g->actions_len > 0 && !ef_pending_trigger(g)) {
             /* the newest action runs; its children go on top in its place */
+            int32_t kind = g->actions[g->actions_len - 1].kind;
+            if (shared && (kind == EF_A_UPDATE_ROUTES || kind == EF_A_UPDATE_CITY_CONNECTIONS)) {
+                *shared = g->actions[--g->actions_len];
+                *stop = 1;
+                return ef_ok();
+            }
             EfAction a = g->actions[--g->actions_len];
-            EF_TRY(ef_execute_action(g, t, &a, history));
+            EF_TRY(ef_execute_action(g, t, &a, s->history));
             continue;
         }
         if (g->current_command >= g->commands) break;
-        if (!command_left) return ef_err(EF_ERR_COMMANDS_NEVER_RAN, 0);
-        command_left = 0;
+        if (!s->waiting) return ef_err(EF_ERR_COMMANDS_NEVER_RAN, 0);
+        s->waiting = 0;
         g->current_command += 1;
-        EF_TRY(ef_execute_command(g, t, player, command, history));
+        EF_TRY(ef_execute_command(g, t, s->player, &s->command, s->history));
     }
     return ef_ok();
+}
+
+/* step.rs submit: count the command and run the command manager */
+EF_FN EfResult ef_submit(EfGame *g, const EfTables *t, int32_t player, const EfCommand *command) {
+    EfSubmit s;
+    int stop = 0;
+    ef_submit_start(g, player, command, &s);
+    return ef_submit_run(g, t, &s, 0, &stop);
 }
 
 /* Free the unit slots no tile reaches and the effect lists no reached unit uses, between
@@ -996,27 +1023,52 @@ EF_FN void ef_collect(EfGame *g) {
         if (ef_lists(g)[l].used_n && !ef_bit(list_reached, l)) memset(&ef_lists(g)[l], 0, sizeof ef_lists(g)[l]);
 }
 
-/* step.rs advance: admit and run the chosen move, then Nature's continuation */
-EF_FN EfResult ef_advance(EfGame *g, const EfTables *t, const EfMove *move, int32_t *elapsed) {
+/* a step under way: its move's command, then Nature's */
+typedef struct {
+    EfSubmit submit;
+    int32_t before_mover, before_turn, nature, pad;   /* nature: the commands Nature has had */
+} EfAdvance;
+
+EF_FN EfResult ef_advance_start(EfGame *g, const EfTables *t, const EfMove *move, EfAdvance *s) {
     int32_t player = ef_mover(g);
     EfCommand command;
     EF_TRY(ef_admit(g, t, move, &command));
-    int32_t before_mover = ef_mover(g), before_turn = g->current_turn;
-    EF_TRY(ef_submit(g, t, player, &command));
-    *elapsed = ef_mover(g) != before_mover || g->current_turn != before_turn;
-    /* Nature's turn ends at once (EndMatch in the final turn), at most 4 times */
-    for (int k = 0; k < 4; k++) {
+    s->before_mover = ef_mover(g);
+    s->before_turn = g->current_turn;
+    s->nature = 0;
+    s->pad = 0;
+    ef_submit_start(g, player, &command, &s->submit);
+    return ef_ok();
+}
+
+/* the step's commands to their end, or to the next action in *shared (ef_submit_run) */
+EF_FN EfResult ef_advance_run(EfGame *g, const EfTables *t, EfAdvance *s, int32_t *elapsed, EfAction *shared, int *stop) {
+    for (;;) {
+        EF_TRY(ef_submit_run(g, t, &s->submit, shared, stop));
+        if (*stop) return ef_ok();
+        if (s->nature == 0) *elapsed = ef_mover(g) != s->before_mover || g->current_turn != s->before_turn;
+        /* Nature's turn ends at once (EndMatch in the final turn), at most 4 times */
         int64_t state = g->current_state;
-        if (state == EF_ENDED || ef_mover(g) != EF_NATURE) break;
+        if (s->nature == 4 || state == EF_ENDED || ef_mover(g) != EF_NATURE) break;
         EfCommand nature;
         memset(&nature, 0, sizeof nature);
         if (state == EF_STARTED) nature.kind = EF_C_END_TURN;
         else if (state == EF_FINAL_TURN) nature.kind = EF_C_END_MATCH;
         else return ef_err(EF_ERR_NATURE_PHASE, 0);
-        EF_TRY(ef_submit(g, t, EF_NATURE, &nature));
+        s->nature += 1;
+        ef_submit_start(g, EF_NATURE, &nature, &s->submit);
     }
     if (ef_mover(g) == EF_NATURE && g->current_state != EF_ENDED) return ef_err(EF_ERR_NATURE_SETTLE, 0);
     g->decisions += 1;
+    return ef_ok();
+}
+
+/* step.rs advance: admit and run the chosen move, then Nature's continuation */
+EF_FN EfResult ef_advance(EfGame *g, const EfTables *t, const EfMove *move, int32_t *elapsed) {
+    EfAdvance s;
+    int stop = 0;
+    EF_TRY(ef_advance_start(g, t, move, &s));
+    EF_TRY(ef_advance_run(g, t, &s, elapsed, 0, &stop));
     ef_collect(g);
     return ef_ok();
 }
