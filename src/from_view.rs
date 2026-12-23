@@ -879,6 +879,7 @@ fn build(
     g.actions.clear();
     g.triggers.clear();
     g.needs_routes = false;
+    settle_patina(&mut g, t);
     // what the screen shows besides the board: a choice to make, or the final turn
     for r in rows {
         match r[0] {
@@ -906,6 +907,41 @@ fn build(
         }
     }
     Ok(g)
+}
+
+/// Date the improvements whose level grows with age ("patina": the temples and the fungi), for
+/// every owner. The view shows neither their level nor the turn they were built, and a level is
+/// worked out from that turn (`economy::level_for`): one dated turn 0 would catch up on all its
+/// levels at its owner's next turn, and hand out every level's reward again.
+///
+/// - Fungi give their city population as they grow, which the city's own numbers already count:
+///   they are fully grown (a level more for an owner with Microbes, as `level_for` has it).
+/// - Temples give score, which the owner's score already counts: they grow on from the level they
+///   have here (0 where only the view speaks, else the fill's), a level each `growth_rate` turns.
+fn settle_patina(g: &mut Game, t: &Tables) {
+    let turn = g.current_turn;
+    for i in 0..g.tiles.len() {
+        let owner = g.tiles[i].owner;
+        let Some(m) = g.tiles[i].improvement else {
+            continue;
+        };
+        let Some(d) = t.improvements.get(m.kind as usize) else {
+            continue;
+        };
+        if !d.improvement_abilities.has("patina") {
+            continue;
+        }
+        let level = if d.growth_rewards.iter().any(|r| r.population != 0) {
+            let microbes = crate::menu::player_ability(g, t, owner, "microbes");
+            d.max_level.unwrap_or(0) + i32::from(microbes)
+        } else {
+            m.level
+        };
+        if let Some(m) = g.tile_mut(i).improvement.as_mut() {
+            m.level = level;
+            m.founded = turn - level * d.growth_rate.unwrap_or(0);
+        }
+    }
 }
 
 /// Centipede chains (`linked.rs`): the view does not link a head to its segments. A segment

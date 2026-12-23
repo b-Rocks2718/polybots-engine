@@ -1060,3 +1060,177 @@ fn a_dead_seat_with_an_unexplored_capital_survives_end_turn() {
         ended(&mut s, "explored board");
     }
 }
+
+/// A game at turn 12 in which seat 1 sees the whole board, and beside each capital stands an
+/// improvement of `kind` at `level`, as old as that level needs.
+fn grown_improvements(t: &Tables, kind: &str, level: i32) -> (Game, ViewConfig, Vec<usize>) {
+    let config = Config {
+        rules: 124,
+        seed: 42,
+        size: 11,
+        map: 1,
+        mode: 4,
+        tribes: vec![17, 2],
+        action_limit: 500,
+    };
+    let mut g = reset(&config, CATALOG, t).unwrap();
+    let vc = ViewConfig::of(&g).unwrap();
+    g.current_turn = 12;
+    // the seats have met: the view shows the other's score
+    g.players[0].known_players.push(2);
+    g.players[1].known_players.push(1);
+    for i in 0..g.tiles.len() {
+        if !g.tiles[i].explorers.contains(&1) {
+            g.tile_mut(i).explorers.push(1);
+        }
+    }
+    let kind = t.improvements.id(kind).unwrap();
+    let rate = t.improvements.get(kind).unwrap().growth_rate.unwrap();
+    let mut at = Vec::new();
+    for seat in [1, 2] {
+        let city = g.player(seat).unwrap().start_tile;
+        let proto = g.tiles[g.index(city).unwrap()].improvement.unwrap();
+        let i = (0..g.tiles.len())
+            .find(|&i| {
+                let x = &g.tiles[i];
+                x.owner == seat && x.ruling_city == city && x.improvement.is_none()
+            })
+            .unwrap();
+        let x = g.tile_mut(i);
+        x.resource = None;
+        x.improvement = Some(engine_fast::state::Improvement {
+            kind: kind as i32,
+            owner: 0,
+            founder: seat,
+            level,
+            founded: 12 - level * rate,
+            named: false,
+            ..proto
+        });
+        at.push(i);
+    }
+    (g, vc, at)
+}
+
+fn end_turn(g: &mut Game, t: &Tables) {
+    let (_, cands) = rows(g, t).unwrap();
+    let end = cands.iter().find(|c| c.action.kind == 15).unwrap();
+    engine_fast::step::advance(g, t, &end.action).unwrap();
+}
+
+/// Per seat, its capital's population and progress (level) and its score.
+fn capitals(g: &Game) -> Vec<(i32, i32, i64)> {
+    [1, 2]
+        .into_iter()
+        .map(|seat| {
+            let p = g.player(seat).unwrap();
+            let m = g.tile(p.start_tile).unwrap().improvement.unwrap();
+            (m.population, m.level, p.score)
+        })
+        .collect()
+}
+
+/// A grown fungus has given its city its population already, and the city's numbers in the view
+/// count it: in the shadow it gives neither seat anything at the next turns, with Microbes (which
+/// lets it grow a level higher) or without. Without `settle_patina` both cities go from 0 to 1.
+#[test]
+fn a_grown_fungus_gives_its_city_nothing_twice() {
+    let t = Tables::compile(CATALOG).unwrap();
+    let microbes = (0..64)
+        .find(|&k| {
+            t.techs
+                .get(k)
+                .is_some_and(|x| x.ability_unlocks.has("microbes"))
+        })
+        .unwrap() as i32;
+    for known in [false, true] {
+        let level = 1 + i32::from(known);
+        let (mut g, vc, at) = grown_improvements(&t, "fungi", level);
+        if known {
+            for p in g.players.iter_mut().filter(|p| p.action.id != 255) {
+                p.available_tech.push(microbes);
+                p.unlocked_tech_cache = Some(p.available_tech);
+            }
+        }
+        let mut v = View::default();
+        view::write(&g, &t, 1, &mut v).unwrap();
+        let fill = known_fill(&g, 1);
+        let mut s = Game::from_view(&v, &vc, &Extras::default(), &fill, CATALOG, &t).unwrap();
+        // the shadow and the real game alike: the levels stand, the cities gain nothing
+        let (before, real) = (capitals(&s), capitals(&g));
+        for turn in 0..6 {
+            end_turn(&mut s, &t);
+            end_turn(&mut g, &t);
+            assert_eq!(capitals(&s), before, "known {known}, turn {turn}: shadow");
+            for &i in &at {
+                assert_eq!(s.tiles[i].improvement.unwrap().level, level, "turn {turn}");
+            }
+            assert_eq!(capitals(&g), real, "known {known}, turn {turn}: real");
+        }
+    }
+}
+
+/// An old enemy temple gave its score when it grew. Its level is not in the view, and in the
+/// shadow it goes on growing a level each two turns from now; without `settle_patina` it caught up
+/// on every level at its owner's next turn (level 3: a score of 630 became 930).
+#[test]
+fn an_old_enemy_temple_does_not_catch_up_on_its_score() {
+    let t = Tables::compile(CATALOG).unwrap();
+    for kind in ["temple", "foresttemple", "mountaintemple"] {
+        let (g, vc, at) = grown_improvements(&t, kind, 3);
+        let mut v = View::default();
+        view::write(&g, &t, 1, &mut v).unwrap();
+        let fill = known_fill(&g, 1);
+        let mut s = Game::from_view(&v, &vc, &Extras::default(), &fill, CATALOG, &t).unwrap();
+        let scores = |g: &Game| [1, 2].map(|k| g.player(k).unwrap().score);
+        let before = scores(&s);
+        assert_eq!(before, scores(&g), "{kind}: the view's scores");
+        // the enemy's turn 12, then turn 13 for both: no temple is two turns older
+        for turn in 0..3 {
+            end_turn(&mut s, &t);
+            assert_eq!(scores(&s), before, "{kind}, turn {turn}");
+        }
+        // turn 14: each grows its one level, at its owner's turn
+        end_turn(&mut s, &t);
+        assert_eq!(scores(&s), [before[0] + 100, before[1]], "{kind}");
+        end_turn(&mut s, &t);
+        assert_eq!(scores(&s), before.map(|x| x + 100), "{kind}");
+        for &i in &at {
+            assert_eq!(s.tiles[i].improvement.unwrap().founded, 12, "{kind}");
+        }
+    }
+}
+
+/// A temple the fill places under the fog has the level the fill gives it, and the age of that level.
+#[test]
+fn a_filled_temple_keeps_its_level() {
+    let t = Tables::compile(CATALOG).unwrap();
+    let (g, vc, mut v) = base_view_game(&t);
+    v.turn = 9;
+    let n = g.tiles.len();
+    let explored = view::plane("explored").unwrap() * n;
+    let at = (0..n).find(|&i| v.tiles[explored + i] == 0).unwrap();
+    let mut tiles = vec![
+        TileFill {
+            terrain: 3,
+            ..TileFill::default()
+        };
+        n
+    ];
+    tiles[at] = TileFill {
+        terrain: 3,
+        improvement: t.improvements.id("temple").unwrap() as i32,
+        level: 2,
+        owner: 2,
+        ..TileFill::default()
+    };
+    let fill = Fill {
+        tiles: Some(tiles),
+        ..known_fill(&g, 1)
+    };
+    let mut s = Game::from_view(&v, &vc, &Extras::default(), &fill, CATALOG, &t).unwrap();
+    let score = s.player(2).unwrap().score;
+    end_turn(&mut s, &t);
+    assert_eq!(s.tiles[at].improvement.unwrap().level, 2);
+    assert_eq!(s.player(2).unwrap().score, score);
+}
