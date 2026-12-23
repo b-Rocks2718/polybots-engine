@@ -741,7 +741,7 @@ fn reset_device_skips_host_readback_and_matches_cpu() {
 
     // Empty reset_device while stale: zero traffic both ways.
     let t_empty = gpu.traffic();
-    gpu.reset_device(&[]).unwrap();
+    gpu.reset_device::<Config>(&[]).unwrap();
     assert_eq!(gpu.traffic(), t_empty);
 
     // Lazy sync reconciles every slot's host mirror and preserves host-refused reasons (including
@@ -781,7 +781,7 @@ fn reset_device_skips_host_readback_and_matches_cpu() {
     actions.write(&moves).unwrap();
     gpu.step_device(actions.ptr, actions.bytes).unwrap();
     cpu.step(&moves, &mut applied).unwrap();
-    gpu.reset(&[]).unwrap();
+    gpu.reset::<Config>(&[]).unwrap();
     assert_eq!(gpu.status(0), cpu.status(0));
     assert_eq!(gpu.moves(0), cpu.moves(0));
 

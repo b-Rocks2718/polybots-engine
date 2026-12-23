@@ -62,7 +62,7 @@ only on a phone or tablet.
 To build the GPU backend from source, run `maturin build --release --features cuda` in
 `python/` on a machine with CUDA 12 and its `nvcc`. `EF_CUDA_ARCH` picks the GPU architecture
 (default `sm_86`, which runs on compute capability 8.6 to 8.9 only). The wheel it writes is
-named `engine_fast-0.4.0+m3-cp311-abi3-*.whl`. The device code takes several minutes to compile.
+named `engine_fast-0.5.0+m3-cp311-abi3-*.whl`. The device code takes several minutes to compile.
 
 ## Quick start
 
@@ -85,7 +85,8 @@ while True:
 
 ## The batch, call by call
 
-**`Batch(games, size=11, workers=1, backend="cpu", outputs=(), rules=None, max_moves=None)`**
+**`Batch(games, size=11, workers=1, backend="cpu", outputs=(), rules=None, max_moves=None,
+max_seats=4)`**
 - `games` slots that share one board side: 11 to 30, or 8 for nano.
 - `workers` threads play the games; with one worker they are played on the calling thread.
 - `backend` is `"cpu"` or `"gpu"` (see [The GPU backend](#the-gpu-backend)).
@@ -95,6 +96,9 @@ while True:
   30 x 30 boards, whose lists can reach several thousand moves; each slot takes 28 bytes of
   device memory per move of room (36 with the attack previews). `batch.max_moves` reads it
   (None on the cpu backend).
+- `max_seats` (4, 5 or 6) is the most seats a game of the batch may have; a larger game is refused
+  in its slot. The rows of `views()`, `scoreboard()` and `progression()` have room for that many,
+  so at 4, the default, every array has its usual shape. `batch.max_seats` reads it.
 - `rules` is the path of a rule file; the default is the file the `ENGINE_FAST_RULES` variable
   names (an empty variable counts as unset), else the rules the package carries. The file must
   be in the engine's own format (a `format` key), or the call raises.
@@ -104,12 +108,20 @@ while True:
 - Raises for a board side outside the range, an unknown output, a CPU-only output with
   `backend="gpu"`, or `"gpu"` in a build without CUDA.
 
-**`reset(slots, seeds, tribes, map=2, mode=4, action_limit=1000)`**
+**`reset(slots, seeds, tribes, map=2, mode=4, action_limit=1000, team_ids=None)`**
 - Starts a new game in each of `slots`, with the matching entry of `seeds`. A slot can be reset
   at any time.
-- `tribes` has one tribe id (2 to 17) per seat, two to four seats. `map` is the map preset
+- `tribes` has one tribe id (2 to 17) per seat, two to `max_seats` seats. `map` is the map preset
   (1 to 6) and `mode` the game mode: 1 Perfection, 2 Domination, 3 Glory, 4 Might.
 - A game stops as truncated after `action_limit` decisions (1 to 10 000).
+- `team_ids` puts the seats on teams: one id per seat, from 0 to the number of seats less one, on
+  at least two teams (`[0, 0, 1, 1]`, or `[0, 1, 2, 0, 1, 2]` with `max_seats=6`); anything else
+  raises. With None every seat plays for itself.
+  - A team game ends once its living seats are all of one team or, in Might, once one team's seats
+    hold every capital between them. A turn or score limit goes to the first seat of the ranking,
+    and its team.
+  - Teams change nothing else, and no array of a game in play shows them but `team_ids()`: seats of
+    a team can attack each other, share no vision, and make peace only by a treaty.
 - The whole call uses one configuration. A configuration the engine does not take refuses those
   slots (status 4) rather than raising. It raises if a slot is out of range or named twice,
   `slots` and `seeds` differ in length, or a seed is outside int32.
@@ -143,7 +155,8 @@ snapshots stay in device memory.
   view hides: a dict, every key optional: `seed`, `stars` {seat: n}, `techs` {seat: [ids]},
   `tiles` (size*size rows of terrain, climate, resource, improvement, level, owner,
   capital_of, road, effects), `units` (rows of tile, kind, owner, health in tenths or 0 for
-  full, veteran, effects), `health` {tile: tenths}, `peace_offered`, `dead`, `decisions`.
+  full, veteran, effects), `health` {tile: tenths}, `peace_offered`, `dead`, `decisions`,
+  `teams` (default: those of `src`).
   Unexplored tiles default to ocean and other players to 0 stars and their starting techs. The
   shadow's legal moves equal `src`'s wherever they read only what the view shows and the fill
   states: always for a fully explored board, and about 96 % of Arena decisions under fog
@@ -158,7 +171,7 @@ snapshots stay in device memory.
 - `clear(slot)` empties a slot (a slot out of range is a `ValueError`). `determinize_slot(src,
   dst, seat, ...)` is upstream's belief determinizer, for games of two seats only, and
   `build_world_from_view(dst, seat, tiles, scalars, players, tech, ...)` upstream's builder of a
-  game of two to four seats from view arrays and a belief (`ARCHITECTURE.md` compares them with
+  game of two to six seats from view arrays and a belief (`ARCHITECTURE.md` compares them with
   `load_view`). These three are on the cpu backend only.
 
 ```python
@@ -169,7 +182,24 @@ batch.restore(snap, slots=[1], which=[0])   # slot 1 back to the root
 batch.load_view(2, 0, fill={"stars": {2: 5}})   # a shadow of slot 0's player's view
 ```
 
-**`winner()`**: int32 per slot, the winner's player id of an ended game, 0 otherwise.
+**`winner()`**: int32 per slot, the winner's player id of an ended game, 0 otherwise. In a team
+game it is one of the winning team's living seats.
+
+**`winning_team()`**, **`winning_seats()`**, **`team_ids()`**, on both backends:
+- `winning_team()` is int32 per slot: the team of an ended game's winner, -1 otherwise.
+- `winning_seats()` is bool `[games, max_seats]`, seat `s` in column `s - 1`: the seats of the
+  winning team still alive at the end. All False until the game has ended.
+- `team_ids()` is int32 `[games, max_seats]`: each seat's team, -1 past the seats and in slots
+  without a game.
+- Without teams, seat `s` is team `s - 1`, and the winner is the only winning seat.
+- On the gpu backend these copy 32 bytes per slot to the host, so a device loop can ask for them.
+
+```python
+batch = engine_fast.Batch(games=64, size=16, max_seats=6)
+batch.reset(np.arange(64), np.arange(64), tribes=[2, 3, 4, 5, 6, 7], team_ids=[0, 0, 1, 1, 2, 2])
+...                                         # play to the end
+won = batch.winning_seats()                 # bool [64, 6]
+```
 
 **`reason(slot)`**: why a slot was refused or failed, for example the name of a rule the engine
 does not implement.
@@ -193,7 +223,7 @@ slot:
 - `tiles`, int16 `[games, planes, size * size]`: `tiles[slot, plane, y * size + x]`, with the
   planes named in `TILE_PLANES` (terrain, owner, units and so on).
 - `scalars`, int32 `[games, 3]`, columns named in `SCALAR_FIELDS` (the viewer, the turn, stars).
-- `players`, int64 `[games, 4, 4]`: the viewer first, then the players it has met; columns
+- `players`, int64 `[games, max_seats, 4]`: the viewer first, then the players it has met; columns
   `PLAYER_FIELDS`. `seat` is the player's id, the same numbers as `winner()` and a move's
   `opponent`.
 - `tech`, int16 `[games, technologies]`: the ids of the viewer's technologies, in ascending
@@ -231,7 +261,7 @@ boosts or a foreign city's population progress, so none is computed unless asked
 | `city_score` | `city_score()` | int32 `[games, size * size]` | per explored city, its score: base, (level + 1) x 50, progress x 5, and its monuments' growth |
 | `border_edges` | `border_edges()` | int16 `[games, size * size]` | per explored tile, the sides where its owner's territory ends, as bits: 1 north (y + 1), 2 south, 4 east, 8 west; 0 on an unowned tile |
 | `hidden_enemy_nearby` | `hidden_enemy_nearby()` | int16 `[games, size * size]` | 1 on each of the player to move's own panel units adjacent to an invisible foreign unit not at peace (the game's eye/detect indicator for Cloaks and Dinghies), 0 on its other own panel units, -1 elsewhere |
-| `scoreboard` | `scoreboard()` | int64 `[games, 4, 2]` | per non-Nature player in the match, `(seat, score)` from Turn 0 (`SCOREBOARD_FIELDS = ["seat", "score"]`), viewer first then remaining players in ascending seat order, -1 in unused rows and slots not playing; never includes tribe, relation, stars, or cities |
+| `scoreboard` | `scoreboard()` | int64 `[games, max_seats, 2]` | per non-Nature player in the match, `(seat, score)` from Turn 0 (`SCOREBOARD_FIELDS = ["seat", "score"]`), viewer first then remaining players in ascending seat order, -1 in unused rows and slots not playing; never includes tribe, relation, stars, or cities |
 | `progression` | `progression()` | int32 `[games, PROGRESSION_LEN]` (73) | the player's lists in fixed rows: units lost, start tile, revealed resources, monuments, tasks, lighthouses and embassies (below) |
 | `other_view` | `other_views()` | as `views()` | the view of the next seat in turn order after the player to move, dead players skipped (when every other player is dead, the next of them); -1 in slots not playing. For a critic that may see more than the player, never as a policy's input. Raises while a slot holds a loaded live game |
 
@@ -247,6 +277,10 @@ its list's end is -1 throughout:
 | `tasks` | 11 to 40 | 10 x `kind`, `completed`, `counter` | each task: its kind, 1 if completed, the counter it keeps (peaceful turns, kills, conversions; -1 for tasks that keep none) |
 | `lighthouses` | 41 to 64 | 4 x `tile`, `explorer_1` to `explorer_5` | each lighthouse corner the player has explored: its tile and the seats that explored it, in order (0 past the end) |
 | `embassy` | 65 to 72 | 4 x `theirs`, `ours` | per row of `players()`: the level of that player's embassy in the player's capital, and of the player's in theirs (0: none) |
+
+With `max_seats` above 4, `progression` is longer: a lighthouse's explorer fields go up to
+`explorer_6` or `explorer_7` and there is an embassy row per seat, so it has 79 columns for 5 seats
+and 85 for 6. `PROGRESSION` and `PROGRESSION_LEN` describe the row of 4.
 
 Asking for every output slows a step by about a quarter to a third on the GPU; asking for none
 costs nothing.

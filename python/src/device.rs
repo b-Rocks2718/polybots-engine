@@ -3,7 +3,7 @@
 //! version 3), and a policy's actions taken from a CUDA array. Nothing here copies per-game
 //! data between the host and the device.
 
-use engine_fast_batch::outputs::{Plane, PROGRESSION_LEN};
+use engine_fast_batch::outputs::{progression_len, Plane};
 use engine_fast_gpu::device::{on_device, Exports};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -61,12 +61,12 @@ impl DeviceArray {
 /// The batch's exported arrays by name: `status`, `winner`, `counts`, `applied` (int32 per
 /// slot), `moves` (int32 `[games, max_rows, len(MOVE_FIELDS)]`, rows past `counts` zero),
 /// `tiles` (int16 `[games, len(TILE_PLANES), size * size]`), `scalars` (int32 `[games,
-/// len(SCALAR_FIELDS)]`), `players` (int64 `[games, 4, len(PLAYER_FIELDS)]`) and `tech`
+/// len(SCALAR_FIELDS)]`), `players` (int64 `[games, max_seats, len(PLAYER_FIELDS)]`) and `tech`
 /// (int16 `[games, technology ids]`), laid out as the host calls hand them out (-1 rows for
 /// slots not playing); with the optional outputs also each by its name in `OUTPUTS` (`previews`
 /// int16 `[games, max_rows, 4]`; the planes int16 `[games, size * size]`; `income` int32
 /// `[games]`; `city_score` int32 `[games, size * size]`; `progression` int32 `[games,
-/// PROGRESSION_LEN]`; `scoreboard` int64 `[games, 4, 2]`), and the other seat's view as `other_tiles`, `other_scalars`,
+/// PROGRESSION_LEN]`, longer with `max_seats` above 4; `scoreboard` int64 `[games, max_seats, 2]`), and the other seat's view as `other_tiles`, `other_scalars`,
 /// `other_players` and `other_tech`, laid out as the mover's (`other_views`).
 pub fn arrays<'py>(
     py: Python<'py>,
@@ -74,7 +74,7 @@ pub fn arrays<'py>(
     x: &Exports,
     games: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let g = games as u64;
+    let (g, seats) = (games as u64, x.seats as u64);
     let per_slot = |name: &str, ptr: u64| (name.to_owned(), "<i4", vec![g], None, ptr);
     let list = vec![
         per_slot("status", x.status),
@@ -96,7 +96,7 @@ pub fn arrays<'py>(
             x.tiles,
         ),
         ("scalars".to_owned(), "<i4", vec![g, 3], None, x.scalars),
-        ("players".to_owned(), "<i8", vec![g, 4, 4], None, x.players),
+        ("players".to_owned(), "<i8", vec![g, seats, 4], None, x.players),
         (
             "tech".to_owned(),
             "<i2",
@@ -128,14 +128,14 @@ pub fn arrays<'py>(
         list.push(("city_score".to_owned(), "<i4", vec![g, cells], None, x.city_score));
     }
     if x.progression != 0 {
-        let row = vec![g, PROGRESSION_LEN as u64];
+        let row = vec![g, progression_len(x.seats as usize) as u64];
         list.push(("progression".to_owned(), "<i4", row, None, x.progression));
     }
     if x.scoreboard != 0 {
         list.push((
             "scoreboard".to_owned(),
             "<i8",
-            vec![g, 4, 2],
+            vec![g, seats, 2],
             None,
             x.scoreboard,
         ));
@@ -159,7 +159,7 @@ pub fn arrays<'py>(
             (
                 "other_players".to_owned(),
                 "<i8",
-                vec![g, 4, 4],
+                vec![g, seats, 4],
                 None,
                 x.other_players,
             ),

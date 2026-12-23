@@ -124,6 +124,25 @@ pub fn eliminate(g: &mut Game, t: &Tables, actor: i32, victim: i32) {
     }
 }
 
+/// Give `id` a second city, far from being its capital, so that losing the capital does not
+/// eliminate it.
+pub fn second_city(g: &mut Game, id: i32) {
+    let from = g.index(capital(g, id)).unwrap();
+    let city = g.tiles[from].improvement;
+    let i = (0..g.tiles.len())
+        .find(|&i| {
+            let x = &g.tiles[i];
+            x.owner == 0 && x.improvement.is_none() && x.unit.is_none()
+        })
+        .unwrap();
+    let x = g.tile_mut(i);
+    x.owner = id;
+    x.ruling_city = x.coordinates;
+    x.improvement = city;
+    let k = g.players.iter().position(|p| p.action.id == id).unwrap();
+    g.players[k].cities += 1;
+}
+
 /// Whether the match is decided (its last command is EndMatch); then ends it and returns the
 /// winner.
 pub fn settle(g: &mut Game, t: &Tables) -> Option<i32> {

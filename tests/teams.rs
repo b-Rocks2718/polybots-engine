@@ -100,25 +100,6 @@ pub fn a_fallen_teammate_does_not_win() {
     assert_eq!(&g.living_of(0).unwrap()[..], &[2]);
 }
 
-/// Give `id` a second city, far from being its capital, so that losing the capital does not
-/// eliminate it.
-fn second_city(g: &mut Game, id: i32) {
-    let from = g.index(capital(g, id)).unwrap();
-    let city = g.tiles[from].improvement;
-    let i = (0..g.tiles.len())
-        .find(|&i| {
-            let x = &g.tiles[i];
-            x.owner == 0 && x.improvement.is_none() && x.unit.is_none()
-        })
-        .unwrap();
-    let x = g.tile_mut(i);
-    x.owner = id;
-    x.ruling_city = x.coordinates;
-    x.improvement = city;
-    let k = g.players.iter().position(|p| p.action.id == id).unwrap();
-    g.players[k].cities += 1;
-}
-
 /// Might, where capitals win: one team's seats hold all four capitals, two each, with both
 /// enemies still alive elsewhere. In Domination the same position goes on; so does it in Might
 /// without teams, where one seat has to hold them all.

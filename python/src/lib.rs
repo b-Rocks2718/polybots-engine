@@ -3,11 +3,12 @@
 //! owned by the caller, except the GPU's `device_arrays`, which are device memory.
 
 use ::engine_fast::from_view::{Fill, TileFill, UnitFill};
-use ::engine_fast::reset::Config;
-use ::engine_fast::state::Game;
+use ::engine_fast::reset::{Config, Match};
+use ::engine_fast::state::{check_teams, Game};
 use ::engine_fast::view::{View, TILE_PLANES};
 use batch::outputs::{
-    Plane, OUTPUTS, PLAYER_FIELDS, PROGRESSION_LEN, SCALAR_FIELDS, SCOREBOARD_FIELDS, VIEW_SEATS,
+    progression_len, Plane, OUTPUTS, PLAYER_FIELDS, PROGRESSION_LEN, ROOM, SCALAR_FIELDS,
+    SCOREBOARD_FIELDS, VIEW_SEATS,
 };
 use engine_fast_batch as batch;
 use numpy::ndarray::{Array1, Array2, Array3, Axis};
@@ -54,6 +55,18 @@ fn rules(path: Option<String>) -> PyResult<Cow<'static, str>> {
         )));
     }
     Ok(Cow::Owned(text))
+}
+
+/// `config` with `team_ids` for its seats, if there are any: teams that no game can have are the
+/// caller's mistake and raise.
+fn on_teams(config: Config, team_ids: &Option<Vec<i32>>) -> PyResult<Match> {
+    if let Some(teams) = team_ids {
+        check_teams(teams, config.tribes.len()).map_err(|e| refuse(format!("team_ids: {e}")))?;
+    }
+    Ok(Match {
+        config,
+        teams: team_ids.clone(),
+    })
 }
 
 fn sha256(text: &str) -> String {
@@ -182,7 +195,31 @@ impl Inner {
     fn tech_ids(&self) -> usize {
         each!(self, b => b.tech_ids())
     }
-    fn reset(&mut self, games: &[(usize, Config)]) -> Result<(), String> {
+    fn max_seats(&self) -> usize {
+        each!(self, b => b.max_seats())
+    }
+    fn team_ids(&mut self, slot: usize) -> Result<Vec<u8>, String> {
+        match self {
+            Inner::Cpu(b) => Ok(b.team_ids(slot)),
+            #[cfg(feature = "cuda")]
+            Inner::Gpu(b) => b.team_ids(slot),
+        }
+    }
+    fn winning_team(&mut self, slot: usize) -> Result<Option<u8>, String> {
+        match self {
+            Inner::Cpu(b) => Ok(b.winning_team(slot)),
+            #[cfg(feature = "cuda")]
+            Inner::Gpu(b) => b.winning_team(slot),
+        }
+    }
+    fn winning_seats(&mut self, slot: usize) -> Result<Vec<i32>, String> {
+        match self {
+            Inner::Cpu(b) => Ok(b.winning_seats(slot)),
+            #[cfg(feature = "cuda")]
+            Inner::Gpu(b) => b.winning_seats(slot),
+        }
+    }
+    fn reset(&mut self, games: &[(usize, Match)]) -> Result<(), String> {
         match self {
             Inner::Cpu(b) => b.reset(games),
             // Every Python host read calls `sync()` before reading slot state, so device-side
@@ -318,7 +355,7 @@ impl Inner {
 /// per board tile (terrain, climate, resource, improvement, level, owner, capital_of, road,
 /// effects bits); `units` rows of six ints (tile, kind, owner, health in tenths or 0 for
 /// full, veteran, effects bits); `health` {tile: tenths}; `peace_offered` [seats]; `dead`
-/// [seats]; `decisions` int.
+/// [seats]; `decisions` int; `teams` [team id per seat] (default: those of the source game).
 fn fill_of(d: Option<&Bound<'_, pyo3::types::PyDict>>, tiles: usize) -> PyResult<Fill> {
     let mut f = Fill::default();
     let Some(d) = d else { return Ok(f) };
@@ -401,6 +438,7 @@ fn fill_of(d: Option<&Bound<'_, pyo3::types::PyDict>>, tiles: usize) -> PyResult
             "peace_offered" => f.peace_offered = v.extract()?,
             "dead" => f.dead = v.extract()?,
             "decisions" => f.decisions = Some(v.extract()?),
+            "teams" => f.teams = v.extract()?,
             other => return Err(refuse(format!("fill: unknown key {other:?}"))),
         }
     }
@@ -459,7 +497,9 @@ fn slot_list(a: &PyArrayLike1<i64, AllowTypeChange>, games: usize) -> PyResult<V
 /// file in the engine's format (default: the `ENGINE_FAST_RULES` environment variable, else the
 /// rules the package carries). `max_moves` (gpu backend) is the room for legal moves per slot, a
 /// power of two from 64 to 16384 (default 2048; a game whose list outgrows it stops, failed);
-/// the cpu backend has no such limit and only checks the value.
+/// the cpu backend has no such limit and only checks the value. `max_seats` (4 to 6, default 4)
+/// is the most seats a game may have: the player, scoreboard and progression rows have room for
+/// that many.
 #[pyclass]
 struct Batch {
     /// this batch's number (`BATCHES`), which its snapshots carry
@@ -511,7 +551,7 @@ impl Batch {
         let techs = self.inner.tech_ids();
         let mut tiles = Array3::from_elem((n, TILE_PLANES.len(), cells), -1i16);
         let mut scalars = Array2::from_elem((n, SCALAR_FIELDS.len()), -1i32);
-        let mut players = Array3::from_elem((n, VIEW_SEATS, PLAYER_FIELDS.len()), -1i64);
+        let mut players = Array3::from_elem((n, self.inner.max_seats(), PLAYER_FIELDS.len()), -1i64);
         let mut tech = Array2::from_elem((n, techs), -1i16);
         for i in 0..n {
             let v = if other {
@@ -572,7 +612,7 @@ impl Batch {
 #[pymethods]
 impl Batch {
     #[new]
-    #[pyo3(signature = (games, size=11, workers=1, backend="cpu", outputs=Vec::new(), rules=None, max_moves=None))]
+    #[pyo3(signature = (games, size=11, workers=1, backend="cpu", outputs=Vec::new(), rules=None, max_moves=None, max_seats=VIEW_SEATS))]
     #[allow(clippy::too_many_arguments)] // Python's keyword arguments
     fn new(
         games: usize,
@@ -582,7 +622,11 @@ impl Batch {
         outputs: Vec<String>,
         rules: Option<String>,
         max_moves: Option<usize>,
+        max_seats: usize,
     ) -> PyResult<Self> {
+        if !ROOM.contains(&max_seats) {
+            return Err(refuse(format!("max_seats is 4 to 6, not {max_seats}")));
+        }
         let max_moves = max_moves.unwrap_or(DEFAULT_MOVES);
         if !(64..=16384).contains(&max_moves) || !max_moves.is_power_of_two() {
             return Err(refuse(format!(
@@ -601,16 +645,19 @@ impl Batch {
             .collect();
         let rules = self::rules(rules)?;
         let inner = match backend {
-            "cpu" => Inner::Cpu(batch::Batch::new(&rules, games, workers).map_err(refuse)?),
+            "cpu" => Inner::Cpu(
+                batch::Batch::with_seats(&rules, games, workers, max_seats).map_err(refuse)?,
+            ),
             #[cfg(feature = "cuda")]
             "gpu" => Inner::Gpu(Box::new(
-                engine_fast_gpu::batch::GpuBatch::with_rows(
+                engine_fast_gpu::batch::GpuBatch::with_seats(
                     &rules,
                     games,
                     workers,
                     size as usize,
                     engine_fast_gpu::device::Outputs::named(&wanted).map_err(refuse)?,
                     max_moves,
+                    max_seats,
                 )
                 .map_err(refuse)?,
             )),
@@ -792,8 +839,9 @@ impl Batch {
 
     /// The player to move's progression row (see `PROGRESSION`: units lost, start tile,
     /// revealed resources, monuments, tasks, lighthouses, embassies), int32 `[games,
-    /// PROGRESSION_LEN]`, -1 past each list's end and in slots not playing. Needs
-    /// `outputs=("progression",)`.
+    /// PROGRESSION_LEN]`, -1 past each list's end and in slots not playing. With `max_seats`
+    /// above 4, each lighthouse has that many more explorer fields and there are that many more
+    /// embassy rows: 79 entries for 5 seats, 85 for 6. Needs `outputs=("progression",)`.
     fn progression<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i32>>> {
         self.asked("progression")?;
         self.inner.sync().map_err(refuse)?;
@@ -801,18 +849,18 @@ impl Batch {
             .map(|slot| self.inner.progression(slot))
             .collect::<Result<Vec<_>, String>>()
             .map_err(refuse)?;
-        self.rows(py, PROGRESSION_LEN, rows)
+        self.rows(py, progression_len(self.inner.max_seats()), rows)
     }
 
     /// Every non-Nature player's `(seat, score)` from Turn 0 (viewer first, then remaining seats
-    /// in ascending order; see `SCOREBOARD_FIELDS`), int64 `[games, 4, 2]`, -1 in unused rows and
-    /// in slots not playing. Never includes tribe, relation, stars, or cities. Needs
+    /// in ascending order; see `SCOREBOARD_FIELDS`), int64 `[games, max_seats, 2]`, -1 in unused
+    /// rows and in slots not playing. Never includes tribe, relation, stars, or cities. Needs
     /// `outputs=("scoreboard",)`.
     fn scoreboard<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<i64>>> {
         self.asked("scoreboard")?;
         self.inner.sync().map_err(refuse)?;
         let n = self.inner.len();
-        let mut out = Array3::from_elem((n, VIEW_SEATS, SCOREBOARD_FIELDS.len()), -1i64);
+        let mut out = Array3::from_elem((n, self.inner.max_seats(), SCOREBOARD_FIELDS.len()), -1i64);
         for slot in 0..n {
             if let Some(row) = self.inner.scoreboard(slot).map_err(refuse)? {
                 out.index_axis_mut(Axis(0), slot)
@@ -834,6 +882,12 @@ impl Batch {
         self.size
     }
 
+    /// The most seats a game of this batch may have (4 to 6).
+    #[getter]
+    fn max_seats(&self) -> usize {
+        self.inner.max_seats()
+    }
+
     /// The SHA-256 of the rule text the batch plays on, however it was named.
     #[getter]
     fn rules_sha256(&self) -> &str {
@@ -841,10 +895,17 @@ impl Batch {
     }
 
     /// Start a new game in each of `slots` (each named once) with the matching entry of
-    /// `seeds`. `tribes` has one tribe id per seat (two to four); `map` and `mode` are the
-    /// game's preset and mode ids; a game stops as truncated after `action_limit` decisions.
-    /// A configuration the engine does not take refuses the slot (status 4), not the call.
-    #[pyo3(signature = (slots, seeds, tribes, map=2, mode=4, action_limit=1000))]
+    /// `seeds`. `tribes` has one tribe id per seat (two to the batch's `max_seats`); `map` and
+    /// `mode` are the game's preset and mode ids; a game stops as truncated after
+    /// `action_limit` decisions. A configuration the engine does not take refuses the slot
+    /// (status 4), not the call.
+    ///
+    /// `team_ids` puts the seats on teams: one id per seat, each below the number of seats, at
+    /// least two teams (`[0, 0, 1, 1]`, `[0, 1, 2, 0, 1, 2]`); anything else raises. None: every
+    /// seat for itself. Teams change when the game ends and nothing else: it is over once the
+    /// living seats are all of one team or, in Might, once one team's seats hold every capital
+    /// between them. Teammates are no allies until they make peace.
+    #[pyo3(signature = (slots, seeds, tribes, map=2, mode=4, action_limit=1000, team_ids=None))]
     #[allow(clippy::too_many_arguments)] // Python's keyword arguments
     fn reset(
         &mut self,
@@ -855,6 +916,7 @@ impl Batch {
         map: i32,
         mode: i32,
         action_limit: u32,
+        team_ids: Option<Vec<i32>>,
     ) -> PyResult<()> {
         let (slots, seeds) = (slots.as_array(), seeds.as_array());
         if slots.len() != seeds.len() {
@@ -872,7 +934,7 @@ impl Batch {
                 action_limit,
             };
             let slot = usize::try_from(slot).map_err(|_| refuse("slot out of range".into()))?;
-            games.push((slot, config));
+            games.push((slot, on_teams(config, &team_ids)?));
         }
         let inner = &mut self.inner;
         py.allow_threads(|| inner.reset(&games)).map_err(refuse)
@@ -880,7 +942,8 @@ impl Batch {
 
     /// Start games for `restart_finished` on background threads (gpu backend), after any
     /// queued before: one per entry of `seeds`, with the rest as in `reset`.
-    #[pyo3(signature = (seeds, tribes, map=2, mode=4, action_limit=1000))]
+    #[pyo3(signature = (seeds, tribes, map=2, mode=4, action_limit=1000, team_ids=None))]
+    #[allow(clippy::too_many_arguments)] // Python's keyword arguments
     fn queue(
         &mut self,
         seeds: PyArrayLike1<i64, AllowTypeChange>,
@@ -888,11 +951,12 @@ impl Batch {
         map: i32,
         mode: i32,
         action_limit: u32,
+        team_ids: Option<Vec<i32>>,
     ) -> PyResult<()> {
         let seeds = seeds.as_array();
         let mut games = Vec::with_capacity(seeds.len());
         for &seed in seeds {
-            games.push(Config {
+            let config = Config {
                 rules: 124,
                 seed: i32::try_from(seed).map_err(|_| refuse("seed out of range".into()))?,
                 size: self.size,
@@ -900,7 +964,8 @@ impl Batch {
                 mode,
                 tribes: tribes.clone(),
                 action_limit,
-            });
+            };
+            games.push(on_teams(config, &team_ids)?);
         }
         match &mut self.inner {
             Inner::Cpu(_) => Err(refuse("queue needs the gpu backend".into())),
@@ -1191,7 +1256,7 @@ impl Batch {
     /// Put into `slot` a shadow game built from what the player to move in `src` sees (its
     /// view, legal moves and embassies) and the belief `fill` (a dict, all keys optional:
     /// `seed`, `stars` {seat: n}, `techs` {seat: [ids]}, `tiles` (size*size, 9), `units`
-    /// (n, 6), `health` {tile: tenths}, `peace_offered`, `dead`, `decisions`) for what it
+    /// (n, 6), `health` {tile: tenths}, `peace_offered`, `dead`, `decisions`, `teams`) for what it
     /// hides; the defaults are those of `Game::from_view`. The shadow's legal moves are
     /// `src`'s wherever they read only what the view shows and the fill states. `src` is
     /// not changed; `slot` may be `src`.
@@ -1311,8 +1376,9 @@ impl Batch {
 
     /// Build a fresh, engine-valid game in `dst` purely from public view arrays (matching
     /// `Batch.views()` or Arena `Turn`) plus a belief sample (cpu backend only; never reads any
-    /// source `Game`). Supports 2–4 players, naval `water`/`carry` units with passengers,
+    /// source `Game`). Supports 2 players to the batch's `max_seats`, naval `water`/`carry` units with passengers,
     /// invisible enemy units on explored or unexplored tiles, and custom opponent explored masks.
+    /// `team_ids` as in `reset`.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         dst,
@@ -1352,6 +1418,7 @@ impl Batch {
         opp_explored=None,
         action_limit=1200,
         peace_offers=vec![],
+        team_ids=None,
     ))]
     fn build_world_from_view(
         &mut self,
@@ -1392,6 +1459,7 @@ impl Batch {
         opp_explored: Option<PyArrayLikeDyn<'_, u8, AllowTypeChange>>,
         action_limit: i32,
         peace_offers: Vec<i32>,
+        team_ids: Option<Vec<i32>>,
     ) -> PyResult<()> {
         let size = self.size;
         if size <= 0 {
@@ -1485,7 +1553,7 @@ impl Batch {
             opp_explored: opp_explored_v.as_deref(),
             rng_seed,
         };
-        b.build_world_from_view(dst, &pub_view, &belief, action_limit)
+        b.build_world_with_teams(dst, &pub_view, &belief, action_limit, team_ids.as_deref())
             .map_err(refuse)
     }
 
@@ -1502,6 +1570,43 @@ impl Batch {
     fn winner<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i32>>> {
         self.inner.sync().map_err(refuse)?;
         Ok(Array1::from_iter((0..self.inner.len()).map(|i| self.inner.winner(i))).into_pyarray(py))
+    }
+
+    /// Per slot: the team that has won once the game has ended, else -1 (int32 `[games]`). It is
+    /// the team of `winner()`; without teams seat `s` is team `s - 1`.
+    fn winning_team<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i32>>> {
+        let teams = (0..self.inner.len())
+            .map(|slot| Ok(self.inner.winning_team(slot)?.map_or(-1, i32::from)))
+            .collect::<Result<Vec<i32>, String>>()
+            .map_err(refuse)?;
+        Ok(Array1::from_vec(teams).into_pyarray(py))
+    }
+
+    /// Per slot and seat: whether the seat is of the winning team and alive at the end (bool
+    /// `[games, max_seats]`, seat `s` in column `s - 1`). All False until the game has ended;
+    /// without teams the winner's alone.
+    fn winning_seats<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<bool>>> {
+        let mut out = Array2::from_elem((self.inner.len(), self.inner.max_seats()), false);
+        for slot in 0..self.inner.len() {
+            for seat in self.inner.winning_seats(slot).map_err(refuse)? {
+                out[(slot, seat as usize - 1)] = true;
+            }
+        }
+        Ok(out.into_pyarray(py))
+    }
+
+    /// Each seat's team (int32 `[games, max_seats]`, seat `s` in column `s - 1`): the `team_ids`
+    /// the game was started with, or `s - 1` without teams; -1 past the game's seats and in
+    /// slots without a game.
+    fn team_ids<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i32>>> {
+        let mut out = Array2::from_elem((self.inner.len(), self.inner.max_seats()), -1i32);
+        for slot in 0..self.inner.len() {
+            let teams = self.inner.team_ids(slot).map_err(refuse)?;
+            for (k, team) in teams.into_iter().enumerate() {
+                out[(slot, k)] = i32::from(team);
+            }
+        }
+        Ok(out.into_pyarray(py))
     }
 
     /// Why a slot was refused or failed ("" otherwise).
@@ -1544,7 +1649,7 @@ impl Batch {
     /// What the player to move may know, for every slot: `(tiles, scalars, players, tech)`.
     /// - `tiles`: int16 `[games, len(TILE_PLANES), size * size]`, tile index `y * size + x`;
     /// - `scalars`: int32 `[games, len(SCALAR_FIELDS)]`;
-    /// - `players`: int64 `[games, 4, len(PLAYER_FIELDS)]`, the viewer first, then the
+    /// - `players`: int64 `[games, max_seats, len(PLAYER_FIELDS)]`, the viewer first, then the
     ///   players it has met;
     /// - `tech`: int16 `[games, number of technology ids]`, the viewer's technologies in
     ///   ascending order.
@@ -1567,11 +1672,11 @@ impl Batch {
 
 fn frame(size: i32, mover: i32, seats: i32) -> PyResult<batch::table::Frame> {
     if !::engine_fast::reset::side_admitted(size)
-        || !(2..=4).contains(&seats)
+        || !(2..=*ROOM.end() as i32).contains(&seats)
         || !(1..=seats).contains(&mover)
     {
         return Err(refuse(
-            "a board side 8 or 11 to 30, 2 to 4 seats, a mover among them".into(),
+            "a board side 8 or 11 to 30, 2 to 6 seats, a mover among them".into(),
         ));
     }
     Ok(batch::table::Frame {

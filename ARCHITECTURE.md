@@ -85,7 +85,7 @@ This file goes from the top down:
 | `frame/src/lib.rs` | value types shared by the crates: coordinates, actions, legal-list entries, attack previews |
 | `batch/src/lib.rs` | `Batch`: slots, `reset`, `step`, statuses, legal moves and views |
 | `batch/src/outputs.rs` | the batch's optional outputs (attack previews, a unit panel's defence, maximum health, movement and attack modifier, income, city work, units, siege and score, border edges, hidden-enemy warning, the progression lists, the scoreboard, the other seat's view) and stepping by action-table slot |
-| `batch/src/determinize.rs` | upstream's belief determinizers: `determinize_game`, a copy of a real two-player game with the opponent's hidden state replaced from sampled arrays, and `build_game_from_view`, a game of two to four players from one seat's view arrays and a belief alone |
+| `batch/src/determinize.rs` | upstream's belief determinizers: `determinize_game`, a copy of a real two-player game with the opponent's hidden state replaced from sampled arrays, and `build_game_from_view`, a game of two to six players from one seat's view arrays and a belief alone |
 | `batch/src/table.rs` | the action table: its layout (`SCHEMA`), encoding a legal move to a slot and back, the legal mask |
 | `batch/src/bin/batch_bench.rs`, `table_check.rs` | CPU throughput benchmark; the action table's coverage over random games |
 | `gpu/kernel/` | the rules in C: one header per area, mirroring `src/` (`step.h`, `menu.h`, `view.h`, ...); `twin.c` builds them for the host, `device.cu` for CUDA |
@@ -158,11 +158,18 @@ partial rules.
   view, and `load_view_of(dst, src, fill)` the shadow of what the player to move in `src`
   sees. A copied, restored or loaded slot plays exactly as the slot or game it came from.
 - **Three ways to a search root.** `load_view_of` (`src/from_view.rs`) builds a new game from the
-  mover's view alone, so nothing hidden can reach it, for two to four seats, on both backends.
+  mover's view alone, so nothing hidden can reach it, for two to six seats, on both backends.
   From upstream, both CPU only (`batch/src/determinize.rs`): `build_world_from_view` builds one
   from view arrays the caller passes (an Arena turn's, for example) and a full belief, for two to
-  four seats. `determinize_slot` edits a copy of the real game. It knows one opponent, so it
+  six seats. `determinize_slot` edits a copy of the real game. It knows one opponent, so it
   refuses a game of more than two seats, and a lighthouse's explorers are lost.
+- **Teams.** `reset::Match` is a `Config` with, optionally, a team per seat. The teams are in
+  `Fixed::teams` (the kernel's `EfGame.team_id`), one for every player, each its own without
+  teams; `turns::winner` (`ef_winner`) alone reads them. A team has won when every living seat is
+  its own or, where capitals win, when its seats hold them all between them, and its first living
+  seat in the ranking is then the selected winner. A limit on turns or score still selects the
+  ranking's first seat, whose team wins with it. An exported state has `config.teams` only in a
+  team game.
 - **`hidden_enemy_nearby` in a shadow.** The plane reads invisible units, which the view leaves
   out, so in a slot made by `load_view_of` it is 0 on all the mover's units even where the real
   game warns. Read it from the real slot; to bring a warning into the shadow, name the hidden
@@ -227,6 +234,9 @@ distributed.
 | `tests/step_allocations.rs` | the step allocates no heap memory per action in the common cases |
 | `tests/mangrove.rs` | a board feature no rule makes is refused on import |
 | `tests/from_view.rs` | the shadow game rebuilds the legal list of the player to move exactly from a fully explored view, at every decision of seeded games and (`--ignored`, needs the records) of 200 replayed Arena games; fogged views are measured and their misses classified; a fogged shadow plays on by itself, also with a dead seat whose capital is out of sight |
+| `tests/six_players.rs` | five and six seats: complete maps on every preset and side from 11 to 30, random play, every pair at peace, and one seat eliminating all the others |
+| `tests/teams.rs` | a team game goes on while two teams live and ends at the capture that leaves one, or in Might gives one every capital; treaties and attacks between teammates are as between any two seats; without teams nothing changes |
+| `batch/tests/many_seats.rs`, `gpu/tests/many_seats_gpu.rs` | batches of two to six seats, their rows and teams; the GPU's equal the CPU's (needs `cuda` and a GPU) |
 | `batch/tests/search.rs` | a cloned, copied, restored or loaded slot equals its source in every observable and plays in step with it; writing to a copy never changes its source; a shadow of a seat's view offers that seat's legal list, plays on by itself, and shows the hidden-enemy warning only for units its fill names |
 | `batch/tests/determinize.rs` | a determinized slot shows the seat's view (but for a lighthouse's explorers), leaves its source as it was and plays on; a hidden resource, present or absent, changes nothing in it, and an invisible unit is left out; more than two seats are refused; a shadow can be built from it |
 | `batch/tests/matches_single_games.rs` | the batch plays each game exactly as the single-game calls do, at any number of threads |
@@ -239,10 +249,13 @@ distributed.
 | `gpu/tests/state_roundtrip.rs`, `narrow.rs` | a game survives the trip to a device block and back; every narrowed field has a stated reason why its value fits |
 | `gpu/tests/float_conformance.rs` | every floating-point expression gives the same bits in Rust, the host build and the GPU |
 | `gpu/tests/batch_gpu.rs`, `device_loop.rs`, `restarts.rs` | the GPU batch equals the CPU batch slot for slot, through the host calls, the device arrays and restarts (needs `cuda` and a GPU) |
+| `gpu/tests/many_seats.rs` | the tests of `tests/six_players.rs` and `tests/teams.rs` once more, every move and winner check of them made by the C rules too (host build) |
+| `gpu/tests/abi.rs` | every `ef_cuda_*` function has the same parameters in `device.cu` and in Rust |
 | `gpu/tests/copies.rs` | no copy between host and device bypasses the byte counter |
 | `gpu/tests/search_gpu.rs` | the device's copies, snapshots and loads equal the CPU batch's (device arrays byte for byte), also after device steps; a raised legal-list capacity plays as the CPU batch, and a list past its capacity stops its game alone |
 | `gpu/tests/large_boards.rs` | (`--ignored`, needs the records) Arena games on 18, 20 and 30 boards replayed on the CPU batch and on GPU batches with the default and a raised capacity: equal at every decision, the default stopping exactly the games whose list outgrows it |
 | `python/tests/test_batch.py` | the Python package: shapes and types, moves by index, slots stopping alone, independence from the number of workers, the optional outputs, rule files and their refusal, the action table |
+| `python/tests/test_teams.py` | the Python side of `max_seats` and `team_ids`, on both backends |
 | `python/tests/test_search.py` | the Python search calls (`copy_slots`, `clone_slot`, `snapshot`, `restore`, `export_state`, `load_state`, `load_view`, `max_moves`) on both backends, and the GPU's equal to the CPU's |
 
 Random play is a smoke test: it reaches rare rules slowly. The tests above compare two

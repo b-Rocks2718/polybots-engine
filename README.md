@@ -38,8 +38,8 @@ Further reading:
 
 ## Fork changes (vs. upstream)
 
-This fork (`0.4.0+m3`, branch `m3-0.4.0-routes`, based on upstream `polybots-dev/polybots-engine`
-`0.4.0`) adds **warp-parallel CUDA throughput optimizations**, in-memory search primitives,
+This fork (`0.5.0+m3`, branch `m3-0.5.0-6p-teams`, based on upstream `polybots-dev/polybots-engine`
+`0.5.0`) adds **warp-parallel CUDA throughput optimizations**, in-memory search primitives,
 fog-of-war shadow-game construction, and configurable GPU legal-move capacity so fast RL
 rollouts, tree search, and multi-world lookahead run directly inside `Batch` on CPU and CUDA:
 
@@ -81,6 +81,9 @@ rollouts, tree search, and multi-world lookahead run directly inside `Batch` on 
     and search from `rules/rules-124.json` and public views.
   - Removes upstream's bundled prebuilt CUDA wheel (which does not include the search calls);
     build this fork from source below.
+- **Five and six seats, and team victory (`max_seats`, `team_ids`):**
+  - Free-for-alls of up to six seats and optional teams (2v2, 2v2v2, any split) on both backends.
+    Teams change the winner check alone (`src/turns.rs`, `gpu/kernel/turns.h`).
 - **Expanded tests & docs:**
   - Adds CPU, GPU, and Python test suites for all fork additions (`tests/from_view.rs`,
     `batch/tests/search.rs`, `batch/tests/determinize.rs`, `gpu/tests/search_gpu.rs`,
@@ -89,14 +92,14 @@ rollouts, tree search, and multi-world lookahead run directly inside `Batch` on 
 
 ## Quick start
 
-This fork (version `0.4.0+m3`) adds search calls (`copy_slots`, `snapshot`, `load_view`,
+This fork (version `0.5.0+m3`) adds search calls (`copy_slots`, `snapshot`, `load_view`,
 `max_moves`, ...) that upstream's packages do not have: build it from source. From a clone of
 the repository, in its top folder (needs a Rust toolchain):
 
     pip install ./python                                  # CPU
     cd python && maturin build --release --features cuda  # CPU and GPU; needs CUDA 12's nvcc
 
-The second command writes `engine_fast-0.4.0+m3-cp311-abi3-*.whl` under `python/target/wheels/`.
+The second command writes `engine_fast-0.5.0+m3-cp311-abi3-*.whl` under `python/target/wheels/`.
 No built wheel is kept in this repository.
 
 Upstream's release has built packages of 0.2.0, without those calls (Python 3.11 or later):
@@ -222,7 +225,8 @@ For the Python package with the GPU backend, run `maturin build --release --feat
 ## Scope
 
 - Rules version 124, the version the Python package plays. The Rust crates also take 123, the
-  version before, which uses the same rule data. Two to four players. Not the Tutorial.
+  version before, which uses the same rule data. Two to six players, each for
+  itself or on teams (two to four on 8 x 8). Not the Tutorial.
 - Board sides 11 to 30, and 8 x 8 ("nano"): a board below the game's smallest, for quick
   experiments. The game's own map generator runs unchanged at that size.
 - Every tribe, the four special tribes (Aquarion, Elyrion, Polaris, Cymanti) included.
@@ -243,6 +247,8 @@ Not verified against recorded games:
   checked in random play only, and random play reaches rare mechanics slowly or not at all;
 - **board sides 19 to 30** and **8 x 8**: random-play checks only;
 - **Continents and Pangea maps** beyond the recorded games' few;
+- **five and six seats**, their maps among them, and **team victory**, which the game itself does
+  not have: the engine's own tests only;
 - the **rule queries and optional outputs** (attack previews, defence bonuses, income, maximum
   health, the other seat's view) and the **action table**: compared on generated games, not
   on recorded ones.
@@ -254,6 +260,19 @@ package. `ARCHITECTURE.md` lists what each one shows.
 
 ## Changes
 
+- **0.5.0+m3:** upstream 0.5.0 merged into this fork, and three things more.
+  - *Five and six seats.* Free-for-alls of two to six seats on both backends, on every board from
+    11 x 11 to 30 x 30. `Batch(..., max_seats=6)` makes the player, scoreboard and progression rows
+    longer; without it (4) every array has the shape it had.
+  - *Team victory.* `reset(..., team_ids=[0, 0, 1, 1])` puts the seats on teams. A game then ends
+    once its living seats are all of one team or, in Might, once one team's seats hold every
+    capital between them. Nothing else knows of teams: teammates fight, trade and see as any two
+    players do, and make peace only by treaty. `winning_team()`, `winning_seats()` and
+    `team_ids()` tell who won.
+  - *Two fixes to `load_view`.* Fungi that had grown, and temples past their first level, paid
+    population and score a second time in a shadow.
+  - A state exported by an earlier version loads as before. The GPU block grew by 3.5 % (112 352
+    bytes before tiles and units, from 108 536).
 - **0.5.0** (upstream): games step faster, most of all late in a game, with identical results. Long Cymanti
   turns no longer stop a game. `Batch.build_world_from_view` has several fixes and a new optional
   argument, `peace_offers`. Batches use more memory than in 0.4.0, and copying games is slower.
