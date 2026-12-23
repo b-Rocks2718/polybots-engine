@@ -88,11 +88,9 @@ EF_FN EfPlayerView ef_view_player(const EfPlayer *me, const EfPlayer *p) {
     return v;
 }
 
-/* view.rs write into a view of ef_view_size(g->tile_cap) bytes, on a block that has passed
- * ef_game_check since it was last written (every
- * entry point checks blocks that come from outside; checking on every call would cost more
- * than the view itself) */
-EF_BIG EfResult ef_view_write(const EfGame *g, const EfTables *t, int32_t viewer, EfView *out) {
+/* Factored view helpers shared by CPU-twin ef_view_write and CUDA warp-cooperative view writer. */
+EF_FN EfResult ef_view_write_head(const EfGame *g, const EfTables *t, int32_t viewer, EfView *out,
+                                  int *mi_out, uint32_t *revealed_out, int *rainbow_out) {
     int mi = ef_player_index(g, viewer);
     if (mi == EF_NONE) return ef_err(EF_ERR_VIEW_PLAYER, 0);
     const EfPlayer *me = &g->players[mi];
@@ -106,91 +104,166 @@ EF_BIG EfResult ef_view_write(const EfGame *g, const EfTables *t, int32_t viewer
     out->rules = ef_i16(g->version);
     if (g->rules_mode < INT16_MIN || g->rules_mode > INT16_MAX) return ef_err(EF_ERR_VIEW_MODE, 0);
     out->mode = (int32_t)g->rules_mode;
-    int16_t *tiles = ef_view_tiles(out);
-    for (int i = 0; i < EF_VIEW_PLANES * n; i++) tiles[i] = EF_VIEW_UNKNOWN;
     uint32_t revealed;
     EF_TRY(ef_revealed_kinds(g, t, viewer, &revealed));
-    const int rainbow = (ef_tribe_flags(t, me->tribe) & EF_TRIBE_RAINBOWVISION) != 0;
+    *mi_out = mi;
+    *revealed_out = revealed;
+    *rainbow_out = (ef_tribe_flags(t, me->tribe) & EF_TRIBE_RAINBOWVISION) != 0;
+    return ef_ok();
+}
+
+EF_FN EfResult ef_view_write_tile(const EfGame *g, const EfTables *t, int32_t viewer, uint32_t revealed,
+                                  int rainbow, int16_t *tiles, int n, int i) {
 #define EF_PLANE(p) (tiles[(p) * n + i])
-    for (int i = 0; i < n; i++) {
-        const EfTile *x = &ef_ctiles(g)[i];
-        if (!ef_tile_explored(x, viewer)) {
-            EF_PLANE(EF_P_EXPLORED) = 0;
-            EF_PLANE(EF_P_RUIN_HINT) = (int16_t)(rainbow && x->has_improvement_n && x->improvement.kind_n == EF_RUIN);
-            continue;
-        }
-        EF_PLANE(EF_P_EXPLORED) = 1;
-        EF_PLANE(EF_P_RUIN_HINT) = 0;
-        EF_PLANE(EF_P_TERRAIN) = ef_i16(x->terrain_n);
-        EF_PLANE(EF_P_CLIMATE) = ef_i16(x->climate_n);
-        /* a resource shows on a tile without an improvement, if the viewer's tech reveals its kind */
-        int16_t resource = 0;
-        if (x->has_resource_n && !x->has_improvement_n && x->resource_n >= 0 && x->resource_n < 32
-            && ((revealed >> x->resource_n) & 1u))
-            resource = ef_i16(x->resource_n);
-        EF_PLANE(EF_P_RESOURCE) = resource;
-        EF_PLANE(EF_P_OWNER) = ef_i16(x->owner_n);
-        EF_PLANE(EF_P_CAPITAL_OF) = ef_i16(x->capital_of_n);
-        int32_t ruling = ef_tile_index(g, x->ruling_city);
-        EF_PLANE(EF_P_RULING_CITY) = ruling == EF_NONE ? EF_VIEW_UNKNOWN : ef_i16(ruling);
-        EF_PLANE(EF_P_ROAD) = (int16_t)(x->has_road_n != 0);
-        EF_PLANE(EF_P_ROUTE) = (int16_t)(x->has_route_n != 0);
-        int16_t effects = 0;
-        for (int k = 0; k < x->effects_len_n; k++) {
-            if (x->effects_n[k] < 0 || x->effects_n[k] >= 15) return ef_err(EF_ERR_VIEW_EFFECT, x->effects_n[k]);
-            effects = (int16_t)(effects | (1 << x->effects_n[k]));
-        }
-        EF_PLANE(EF_P_EFFECTS) = effects;
-        if (x->has_improvement_n && ef_improvement_known(t, x->improvement.kind_n)) {
-            const EfImprovement *m = &x->improvement;
-            EF_PLANE(EF_P_IMPROVEMENT) = ef_i16(m->kind_n);
-            EF_PLANE(EF_P_IMPROVEMENT_LEVEL) = m->kind_n == EF_CITY ? ef_i16(m->level_n) : 0;
-            /* the game draws walls, parks and super units on every city the viewer sees */
-            if (m->kind_n == EF_CITY) {
-                EF_PLANE(EF_P_CITY_PARKS) = (int16_t)m->rewards_n[EF_PARK_REWARD];
-                EF_PLANE(EF_P_CITY_SUPER_UNITS) = (int16_t)m->rewards_n[EF_SUPER_UNIT_REWARD];
-                EF_PLANE(EF_P_CITY_WALL) = (int16_t)(m->rewards_n[EF_CITY_WALL_REWARD] != 0);
-            }
-            if (m->kind_n == EF_CITY && x->owner_n == viewer) {
+    const EfTile *x = &ef_ctiles(g)[i];
+    if (!ef_tile_explored(x, viewer)) {
+        EF_PLANE(EF_P_EXPLORED) = 0;
+        EF_PLANE(EF_P_TERRAIN) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_CLIMATE) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_RESOURCE) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_IMPROVEMENT) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_IMPROVEMENT_LEVEL) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_OWNER) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_CAPITAL_OF) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_RULING_CITY) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_ROAD) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_ROUTE) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_EFFECTS) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_RUIN_HINT) = (int16_t)(rainbow && x->has_improvement_n && x->improvement.kind_n == EF_RUIN);
+        EF_PLANE(EF_P_UNIT_KIND) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_OWNER) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_HEALTH) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_VETERAN) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_EFFECTS) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_PASSENGER) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_MOVED) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_ATTACKED) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_KILLS) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_HOME) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_CITY_POPULATION) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_CITY_CONNECTED) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_CITY_PROGRESS) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_CITY_WALL) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_CITY_PARKS) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_CITY_SUPER_UNITS) = EF_VIEW_UNKNOWN;
+        return ef_ok();
+    }
+    EF_PLANE(EF_P_EXPLORED) = 1;
+    EF_PLANE(EF_P_RUIN_HINT) = 0;
+    EF_PLANE(EF_P_TERRAIN) = ef_i16(x->terrain_n);
+    EF_PLANE(EF_P_CLIMATE) = ef_i16(x->climate_n);
+    /* a resource shows on a tile without an improvement, if the viewer's tech reveals its kind */
+    int16_t resource = 0;
+    if (x->has_resource_n && !x->has_improvement_n && x->resource_n >= 0 && x->resource_n < 32
+        && ((revealed >> x->resource_n) & 1u))
+        resource = ef_i16(x->resource_n);
+    EF_PLANE(EF_P_RESOURCE) = resource;
+    EF_PLANE(EF_P_OWNER) = ef_i16(x->owner_n);
+    EF_PLANE(EF_P_CAPITAL_OF) = ef_i16(x->capital_of_n);
+    int32_t ruling = ef_tile_index(g, x->ruling_city);
+    EF_PLANE(EF_P_RULING_CITY) = ruling == EF_NONE ? EF_VIEW_UNKNOWN : ef_i16(ruling);
+    EF_PLANE(EF_P_ROAD) = (int16_t)(x->has_road_n != 0);
+    EF_PLANE(EF_P_ROUTE) = (int16_t)(x->has_route_n != 0);
+    int16_t effects = 0;
+    for (int k = 0; k < x->effects_len_n; k++) {
+        if (x->effects_n[k] < 0 || x->effects_n[k] >= 15) return ef_err(EF_ERR_VIEW_EFFECT, x->effects_n[k]);
+        effects = (int16_t)(effects | (1 << x->effects_n[k]));
+    }
+    EF_PLANE(EF_P_EFFECTS) = effects;
+    if (x->has_improvement_n && ef_improvement_known(t, x->improvement.kind_n)) {
+        const EfImprovement *m = &x->improvement;
+        EF_PLANE(EF_P_IMPROVEMENT) = ef_i16(m->kind_n);
+        EF_PLANE(EF_P_IMPROVEMENT_LEVEL) = m->kind_n == EF_CITY ? ef_i16(m->level_n) : 0;
+        /* the game draws walls, parks and super units on every city the viewer sees */
+        if (m->kind_n == EF_CITY) {
+            EF_PLANE(EF_P_CITY_PARKS) = (int16_t)m->rewards_n[EF_PARK_REWARD];
+            EF_PLANE(EF_P_CITY_SUPER_UNITS) = (int16_t)m->rewards_n[EF_SUPER_UNIT_REWARD];
+            EF_PLANE(EF_P_CITY_WALL) = (int16_t)(m->rewards_n[EF_CITY_WALL_REWARD] != 0);
+            if (x->owner_n == viewer) {
                 EF_PLANE(EF_P_CITY_POPULATION) = ef_i16(m->population_n);
                 EF_PLANE(EF_P_CITY_PROGRESS) = ef_i16(m->xp_n);
                 EF_PLANE(EF_P_CITY_CONNECTED) = ef_i16(m->connected_to_capital_of_player_n);
+            } else {
+                EF_PLANE(EF_P_CITY_POPULATION) = EF_VIEW_UNKNOWN;
+                EF_PLANE(EF_P_CITY_PROGRESS) = EF_VIEW_UNKNOWN;
+                EF_PLANE(EF_P_CITY_CONNECTED) = EF_VIEW_UNKNOWN;
             }
         } else {
-            EF_PLANE(EF_P_IMPROVEMENT) = 0;
-            EF_PLANE(EF_P_IMPROVEMENT_LEVEL) = 0;
+            EF_PLANE(EF_P_CITY_POPULATION) = EF_VIEW_UNKNOWN;
+            EF_PLANE(EF_P_CITY_CONNECTED) = EF_VIEW_UNKNOWN;
+            EF_PLANE(EF_P_CITY_PROGRESS) = EF_VIEW_UNKNOWN;
+            EF_PLANE(EF_P_CITY_WALL) = EF_VIEW_UNKNOWN;
+            EF_PLANE(EF_P_CITY_PARKS) = EF_VIEW_UNKNOWN;
+            EF_PLANE(EF_P_CITY_SUPER_UNITS) = EF_VIEW_UNKNOWN;
         }
-        EF_PLANE(EF_P_UNIT_KIND) = 0;
-        EF_PLANE(EF_P_UNIT_OWNER) = 0;
-        if (x->unit_n < 0 || x->unit_n >= g->unit_cap) continue;
-        const EfUnit *u = &ef_cunits(g)[x->unit_n];
-        const EfEffectList *fx = ef_effect_list(g, u->effects_n);
-        /* an invisible foreign unit shows only to a player at peace with its owner */
-        if (u->owner_n != viewer && ef_has_effect(fx, EF_INVISIBLE) && ef_relation(g, viewer, u->owner_n) != EF_PEACE)
-            continue;
-        EF_PLANE(EF_P_UNIT_KIND) = ef_i16(u->kind_n);
-        EF_PLANE(EF_P_UNIT_OWNER) = ef_i16(u->owner_n);
-        /* health as the game displays it: (health as u16).div_ceil(10) as i16 */
-        uint32_t health = (uint16_t)(uint32_t)u->health_n;
-        EF_PLANE(EF_P_UNIT_HEALTH) = (int16_t)((health + 9u) / 10u);
-        EF_PLANE(EF_P_UNIT_VETERAN) = (int16_t)(u->promotion_level_n != 0);
-        EF_PLANE(EF_P_UNIT_KILLS) = ef_i16(u->xp_n);
-        if (u->owner_n == viewer) {
-            int16_t unit_effects = 0;
-            for (int k = 0; k < fx->len_n; k++) {
-                if (fx->items_n[k] < 0 || fx->items_n[k] >= 15) return ef_err(EF_ERR_VIEW_EFFECT, fx->items_n[k]);
-                unit_effects = (int16_t)(unit_effects | (1 << fx->items_n[k]));
-            }
-            EF_PLANE(EF_P_UNIT_EFFECTS) = unit_effects;
-            EF_PLANE(EF_P_UNIT_PASSENGER) =
-                (u->passenger_n >= 0 && u->passenger_n < g->unit_cap) ? ef_i16(ef_cunits(g)[u->passenger_n].kind_n) : 0;
-            EF_PLANE(EF_P_UNIT_MOVED) = (int16_t)(u->moved_n != 0);
-            EF_PLANE(EF_P_UNIT_ATTACKED) = (int16_t)(u->attacked_n != 0);
-            int32_t home = ef_tile_index(g, u->home);
-            EF_PLANE(EF_P_UNIT_HOME) = home == EF_NONE ? EF_VIEW_UNKNOWN : ef_i16(home);
+    } else {
+        EF_PLANE(EF_P_IMPROVEMENT) = 0;
+        EF_PLANE(EF_P_IMPROVEMENT_LEVEL) = 0;
+        EF_PLANE(EF_P_CITY_POPULATION) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_CITY_CONNECTED) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_CITY_PROGRESS) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_CITY_WALL) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_CITY_PARKS) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_CITY_SUPER_UNITS) = EF_VIEW_UNKNOWN;
+    }
+    const EfUnit *u = 0;
+    const EfEffectList *fx = 0;
+    if (x->unit_n >= 0 && x->unit_n < g->unit_cap) {
+        const EfUnit *cand = &ef_cunits(g)[x->unit_n];
+        const EfEffectList *cfx = ef_effect_list(g, cand->effects_n);
+        if (!(cand->owner_n != viewer && ef_has_effect(cfx, EF_INVISIBLE) && ef_relation(g, viewer, cand->owner_n) != EF_PEACE)) {
+            u = cand;
+            fx = cfx;
         }
     }
+    if (!u) {
+        EF_PLANE(EF_P_UNIT_KIND) = 0;
+        EF_PLANE(EF_P_UNIT_OWNER) = 0;
+        EF_PLANE(EF_P_UNIT_HEALTH) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_VETERAN) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_EFFECTS) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_PASSENGER) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_MOVED) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_ATTACKED) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_KILLS) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_HOME) = EF_VIEW_UNKNOWN;
+        return ef_ok();
+    }
+    EF_PLANE(EF_P_UNIT_KIND) = ef_i16(u->kind_n);
+    EF_PLANE(EF_P_UNIT_OWNER) = ef_i16(u->owner_n);
+    /* health as the game displays it: (health as u16).div_ceil(10) as i16 */
+    uint32_t health = (uint16_t)(uint32_t)u->health_n;
+    EF_PLANE(EF_P_UNIT_HEALTH) = (int16_t)((health + 9u) / 10u);
+    EF_PLANE(EF_P_UNIT_VETERAN) = (int16_t)(u->promotion_level_n != 0);
+    EF_PLANE(EF_P_UNIT_KILLS) = ef_i16(u->xp_n);
+    if (u->owner_n == viewer) {
+        int16_t unit_effects = 0;
+        for (int k = 0; k < fx->len_n; k++) {
+            if (fx->items_n[k] < 0 || fx->items_n[k] >= 15) return ef_err(EF_ERR_VIEW_EFFECT, fx->items_n[k]);
+            unit_effects = (int16_t)(unit_effects | (1 << fx->items_n[k]));
+        }
+        EF_PLANE(EF_P_UNIT_EFFECTS) = unit_effects;
+        EF_PLANE(EF_P_UNIT_PASSENGER) =
+            (u->passenger_n >= 0 && u->passenger_n < g->unit_cap) ? ef_i16(ef_cunits(g)[u->passenger_n].kind_n) : 0;
+        EF_PLANE(EF_P_UNIT_MOVED) = (int16_t)(u->moved_n != 0);
+        EF_PLANE(EF_P_UNIT_ATTACKED) = (int16_t)(u->attacked_n != 0);
+        int32_t home = ef_tile_index(g, u->home);
+        EF_PLANE(EF_P_UNIT_HOME) = home == EF_NONE ? EF_VIEW_UNKNOWN : ef_i16(home);
+    } else {
+        EF_PLANE(EF_P_UNIT_EFFECTS) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_PASSENGER) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_MOVED) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_ATTACKED) = EF_VIEW_UNKNOWN;
+        EF_PLANE(EF_P_UNIT_HOME) = EF_VIEW_UNKNOWN;
+    }
 #undef EF_PLANE
+    return ef_ok();
+}
+
+EF_FN EfResult ef_view_write_tail(const EfGame *g, const EfTables *t, int32_t viewer, int mi,
+                                  uint32_t revealed, EfView *out) {
+    const EfPlayer *me = &g->players[mi];
+    const int n = g->tile_count;
     /* the viewer's techs, ascending */
     out->tech_len = me->available_tech_len;
     for (int i = 0; i < EF_MAX_TECH; i++) out->tech[i] = 0;
@@ -274,6 +347,20 @@ EF_BIG EfResult ef_view_write(const EfGame *g, const EfTables *t, int32_t viewer
     }
     out->players_len = count;
     return ef_ok();
+}
+
+/* view.rs write into a view of ef_view_size(g->tile_cap) bytes, on a block that has passed
+ * ef_game_check since it was last written (every
+ * entry point checks blocks that come from outside; checking on every call would cost more
+ * than the view itself) */
+EF_BIG EfResult ef_view_write(const EfGame *g, const EfTables *t, int32_t viewer, EfView *out) {
+    int mi = 0, rainbow = 0;
+    uint32_t revealed = 0u;
+    EF_TRY(ef_view_write_head(g, t, viewer, out, &mi, &revealed, &rainbow));
+    int16_t *tiles = ef_view_tiles(out);
+    const int n = g->tile_count;
+    for (int i = 0; i < n; i++) EF_TRY(ef_view_write_tile(g, t, viewer, revealed, rainbow, tiles, n, i));
+    return ef_view_write_tail(g, t, viewer, mi, revealed, out);
 }
 
 #endif /* EF_VIEW_H */

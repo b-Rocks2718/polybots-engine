@@ -91,15 +91,133 @@ EF_BIG EfResult ef_route_accessible(EfGame *g, const EfTables *t, int32_t p, uin
     return ef_ok();
 }
 
-/* the route searches' working arrays */
+/* the route searches' working arrays (reused across all pairs in one ef_update_routes call) */
 typedef struct {
     int32_t costs[EF_MAX_TILES], came_from[EF_MAX_TILES];
+    uint32_t cost_stamp[EF_MAX_TILES];
     int32_t path[EF_MAX_TILES + 2], path_len;
     int32_t open_len;
+    uint32_t cost_gen, open_seq_next;
     int32_t open_tile[EF_ROUTE_OPEN_MAX];
     float open_priority[EF_ROUTE_OPEN_MAX];
+    uint32_t open_seq[EF_ROUTE_OPEN_MAX];
     int32_t routers[EF_MAX_TILES], cities[EF_MAX_TILES], old[EF_MAX_TILES];
+    int32_t rel_id[EF_MAX_PLAYERS], rel_st[EF_MAX_PLAYERS];
+    int32_t rel_len, cached_can_embark, cur_player, pad0;
+    uint8_t tile_flags[EF_MAX_TILES];   /* bit 0: explored, 1: bridge_ab, 2: bridge_kind, 3: water, 4: land_nonwet, 5: wetland, 6: embark_ab, 7: city */
+    uint8_t tile_step5[EF_MAX_TILES];   /* bit 0: road|city|bridge_kind, bit 1: has_route */
+    uint8_t tile_owner[EF_MAX_TILES];
+    uint8_t tile_terrain[EF_MAX_TILES];
 } EfRouteWork;
+
+/* Binary min-heap helpers for ef_router_path: exact FIFO tie-breaking via (priority, seq). */
+EF_FN int ef_rheap_less(const EfRouteWork *w, int a, int b) {
+    float pa = w->open_priority[a], pb = w->open_priority[b];
+    return pa < pb || (pa == pb && w->open_seq[a] < w->open_seq[b]);
+}
+EF_FN void ef_rheap_push(EfRouteWork *w, int32_t tile, float prio) {
+    int i = w->open_len++;
+    uint32_t seq = w->open_seq_next++;
+    while (i > 0) {
+        int par = (i - 1) >> 1;
+        float pp = w->open_priority[par];
+        if (pp < prio || (pp == prio && w->open_seq[par] < seq)) break;
+        w->open_tile[i] = w->open_tile[par];
+        w->open_priority[i] = pp;
+        w->open_seq[i] = w->open_seq[par];
+        i = par;
+    }
+    w->open_tile[i] = tile;
+    w->open_priority[i] = prio;
+    w->open_seq[i] = seq;
+}
+EF_FN int32_t ef_rheap_pop(EfRouteWork *w) {
+    int32_t top = w->open_tile[0];
+    int n = --w->open_len;
+    if (n > 0) {
+        int32_t lt = w->open_tile[n];
+        float lp = w->open_priority[n];
+        uint32_t ls = w->open_seq[n];
+        int i = 0;
+        for (;;) {
+            int l = (i << 1) + 1;
+            if (l >= n) break;
+            int best = l;
+            if (l + 1 < n && ef_rheap_less(w, l + 1, l)) best = l + 1;
+            float bp = w->open_priority[best];
+            if (lp < bp || (lp == bp && ls < w->open_seq[best])) break;
+            w->open_tile[i] = w->open_tile[best];
+            w->open_priority[i] = bp;
+            w->open_seq[i] = w->open_seq[best];
+            i = best;
+        }
+        w->open_tile[i] = lt;
+        w->open_priority[i] = lp;
+        w->open_seq[i] = ls;
+    }
+    return top;
+}
+
+/* Lazy cached relation lookup: only calls ef_relation_state_of (which inserts defaults) on first unseen owner. */
+EF_FN EfResult ef_route_rel_cached(EfGame *g, EfRouteWork *w, int32_t p, int32_t owner, int32_t *out) {
+    for (int k = 0; k < w->rel_len; k++) {
+        if (w->rel_id[k] == owner) { *out = w->rel_st[k]; return ef_ok(); }
+    }
+    int32_t r = -1;
+    EF_TRY(ef_relation_state_of(g, p, owner, &r));
+    if (w->rel_len < EF_MAX_PLAYERS) {
+        w->rel_id[w->rel_len] = owner;
+        w->rel_st[w->rel_len] = r;
+        w->rel_len++;
+    }
+    *out = r;
+    return ef_ok();
+}
+
+/* Fast cached version of ef_route_accessible using per-player tile flags precomputed in EfRouteWork. */
+EF_FN EfResult ef_route_accessible_fast(EfGame *g, const EfTables *t, EfRouteWork *w, int32_t p, uint32_t allowed,
+                                        int32_t from, int32_t to, int *out) {
+    *out = 0;
+    int32_t owner = (int32_t)w->tile_owner[to];
+    int32_t r = -1;
+    if (owner != 0) EF_TRY(ef_route_rel_cached(g, w, p, owner, &r));
+    int owned_or_peace = owner == p || (owner != 0 && r == EF_PEACE);
+    if (owner != 0 && owner != p && !owned_or_peace) return ef_ok();
+    uint8_t tf = w->tile_flags[to];
+    if ((tf & 1u) == 0u) return ef_ok();
+    int32_t terrain = (int32_t)w->tile_terrain[to];
+    if (tf & 2u) { /* bridge ability */
+        if ((tf & 4u) && !ef_has_terrain(allowed, terrain)) {
+            EfXy c = ef_ctiles(g)[to].coordinates;
+            int32_t n;
+#define EF_RANCHOR_F(dx, dy) ((n = ef_tile_index(g, ef_xy(c.x + (dx), c.y + (dy)))) != EF_NONE && ((w->tile_flags[n] & 8u) == 0u))
+            int h = 0, v = 0;
+            if (EF_RANCHOR_F(0, -1) && EF_RANCHOR_F(0, 1)) h = 1;
+            else if (EF_RANCHOR_F(-1, 0) && EF_RANCHOR_F(1, 0)) v = 1;
+#undef EF_RANCHOR_F
+            int32_t dx = ef_ctiles(g)[from].coordinates.x - c.x, dy = ef_ctiles(g)[from].coordinates.y - c.y;
+            if ((h && dy == 0 && dx != 0) || (v && dx == 0 && dy != 0)) return ef_ok();
+        }
+        *out = 1;
+        return ef_ok();
+    }
+    int wet = (tf & 32u) && ef_has_terrain(allowed, EF_WETLAND);
+    if ((tf & 8u) && wet) {
+        *out = 1;
+        return ef_ok();
+    }
+    if ((tf & 8u) && (w->tile_flags[from] & 16u)) {
+        if ((tf & 64u) == 0u || !owned_or_peace) return ef_ok();
+        if (w->cached_can_embark < 0) {
+            int can;
+            EF_TRY(ef_can_embark(g, t, p, &can));
+            w->cached_can_embark = can;
+        }
+        if (!w->cached_can_embark) return ef_ok();
+    }
+    *out = ((tf & 128u) != 0u) || ef_has_terrain(allowed, terrain) || wet;
+    return ef_ok();
+}
 
 /* routes.rs router_path: whether there is a path; it is left in w->path, destination first */
 EF_BIG EfResult ef_router_path(EfGame *g, const EfTables *t, int32_t p, int32_t start, int32_t dest, uint32_t allowed,
@@ -108,60 +226,63 @@ EF_BIG EfResult ef_router_path(EfGame *g, const EfTables *t, int32_t p, int32_t 
     w->path_len = 1;
     w->path[0] = dest;
     if (start == dest) { *found = 1; return ef_ok(); }
-    if (ef_ctiles(g)[dest].has_improvement_n && ef_ctiles(g)[dest].improvement.kind_n == EF_CITY && ef_ctiles(g)[dest].owner_n != 0) {
-        int32_t r;
-        EF_TRY(ef_relation_state_of(g, p, ef_ctiles(g)[dest].owner_n, &r));
-        if (r == EF_PEACE || r == EF_COOL_DOWN) return ef_ok();
+    if (w->tile_flags[dest] & 128u) {
+        int32_t d_owner = (int32_t)w->tile_owner[dest];
+        if (d_owner != 0) {
+            int32_t r;
+            EF_TRY(ef_route_rel_cached(g, w, p, d_owner, &r));
+            if (r == EF_PEACE || r == EF_COOL_DOWN) return ef_ok();
+        }
     }
+    int32_t width = g->width, tile_count = g->tile_count;
     EfXy s = ef_ctiles(g)[start].coordinates, d = ef_ctiles(g)[dest].coordinates;
     int32_t mx = d.x - s.x, my = d.y - s.y;
+    uint32_t gen = ++w->cost_gen;
     w->open_len = 1;
+    w->open_seq_next = 1;
     w->open_tile[0] = start;
     w->open_priority[0] = (float)((mx < 0 ? -mx : mx) + (my < 0 ? -my : my));
-    for (int i = 0; i < g->tile_count; i++) { w->costs[i] = 0; w->came_from[i] = 0; }
+    w->open_seq[0] = 0;
+    w->cost_stamp[start] = gen;
+    w->costs[start] = 0;
+    w->came_from[start] = 0;
     for (int iteration = 0; iteration < 1000; iteration++) {
         if (w->open_len == 0) return ef_ok();
-        int32_t current = w->open_tile[0];
-        for (int k = 1; k < w->open_len; k++) { w->open_tile[k - 1] = w->open_tile[k]; w->open_priority[k - 1] = w->open_priority[k]; }
-        w->open_len -= 1;
+        int32_t current = ef_rheap_pop(w);
         if (current == dest) {
             int32_t c = dest;
-            for (int k = 0; k <= g->tile_count; k++) {
-                c = w->came_from[c];
+            for (int k = 0; k <= tile_count; k++) {
+                c = (w->cost_stamp[c] == gen) ? w->came_from[c] : 0;
                 w->path[w->path_len++] = c;
                 if (c == start) { *found = 1; return ef_ok(); }
             }
             return ef_err(EF_ERR_ROUTER_CHAIN, 0);
         }
-        int32_t cost = w->costs[current];
+        int32_t cost = (w->cost_stamp[current] == gen) ? w->costs[current] : 0;
         if (ef_under_limit(cost, max_cost) && allowed != 0) {
-            EfXy cc = ef_ctiles(g)[current].coordinates;
+            int32_t cx = current % width, cy = current / width;
             for (int32_t dx = -1; dx <= 1; dx++) {
+                int32_t nx = cx + dx;
+                if (nx < 0 || nx >= width) continue;
                 for (int32_t dy = -1; dy <= 1; dy++) {
                     if (dx == 0 && dy == 0) continue;
-                    int32_t next = ef_tile_index(g, ef_xy(cc.x + dx, cc.y + dy));
-                    if (next == EF_NONE) continue;
+                    int32_t ny = cy + dy;
+                    if (ny < 0) continue;
+                    int32_t next = ny * width + nx;
+                    if (next >= tile_count) continue;
                     int ok;
-                    EF_TRY(ef_route_accessible(g, t, p, allowed, current, next, &ok));
+                    EF_TRY(ef_route_accessible_fast(g, t, w, p, allowed, current, next, &ok));
                     if (!ok) continue;
-                    const EfTile *n = &ef_ctiles(g)[next];
-                    int32_t step = (n->has_road_n || n->has_route_n
-                                    || (n->has_improvement_n && (n->improvement.kind_n == EF_CITY || n->improvement.kind_n == EF_BRIDGE)))
-                                       ? 5 : 10;
+                    int32_t step = w->tile_step5[next] ? 5 : 10;
                     int32_t new_cost = ef_wadd(cost, step);
-                    if (w->costs[next] < 1 || new_cost < w->costs[next]) {
+                    int32_t old_cost = (w->cost_stamp[next] == gen) ? w->costs[next] : 0;
+                    if (old_cost < 1 || new_cost < old_cost) {
+                        w->cost_stamp[next] = gen;
                         w->costs[next] = new_cost;
                         w->came_from[next] = current;
-                        EfXy nc = n->coordinates;
-                        float priority = ef_route_priority(d.x - nc.x, d.y - nc.y, new_cost);
-                        int at = w->open_len;
-                        for (int q = 0; q < w->open_len; q++)
-                            if (w->open_priority[q] > priority) { at = q; break; }
+                        float priority = ef_route_priority(d.x - nx, d.y - ny, new_cost);
                         if (w->open_len >= EF_ROUTE_OPEN_MAX) return ef_err(EF_ERR_ROUTE_OPEN_FULL, 0);
-                        for (int q = w->open_len; q > at; q--) { w->open_tile[q] = w->open_tile[q - 1]; w->open_priority[q] = w->open_priority[q - 1]; }
-                        w->open_tile[at] = next;
-                        w->open_priority[at] = priority;
-                        w->open_len += 1;
+                        ef_rheap_push(w, next, priority);
                     }
                 }
             }
@@ -188,7 +309,11 @@ EF_FN EfResult ef_find_path_between(EfGame *g, const EfTables *t, int32_t p, int
     int found;
     EF_TRY(ef_router_path(g, t, p, origin, dest, allowed, o->router_range, w, &found));
     if (found)
-        for (int k = 0; k < w->path_len; k++) ef_tiles(g)[w->path[k]].has_route_n = 1; /* narrow: a flag */
+        for (int k = 0; k < w->path_len; k++) {
+            int32_t idx = w->path[k];
+            ef_tiles(g)[idx].has_route_n = 1; /* narrow: a flag */
+            w->tile_step5[idx] = (uint8_t)(w->tile_step5[idx] | 2u);
+        }
     return ef_ok();
 }
 
@@ -199,20 +324,27 @@ static EF_THREAD_LOCAL EfRouteWork ef_tls_route_scratch;
 
 EF_BIG EfResult ef_update_routes(EfGame *g, const EfTables *t, EfRouteWork *w) {
     int32_t olds = 0;
-    for (int i = 0; i < g->tile_count; i++) {
-        if (ef_ctiles(g)[i].has_route_n) {
-            ef_tiles(g)[i].has_route_n = 0; /* narrow: a flag */
-            ef_tiles(g)[i].had_route_n = 1; /* narrow: a flag */
+    int32_t tc = g->tile_count;
+    int any_router_tile = 0;
+    for (int i = 0; i < tc; i++) {
+        EfTile *x = &ef_tiles(g)[i];
+        if (x->has_route_n) {
+            x->has_route_n = 0; /* narrow: a flag */
+            x->had_route_n = 1; /* narrow: a flag */
             w->old[olds++] = i;
         }
+        w->cost_stamp[i] = 0;
+        if (x->has_improvement_n && x->owner_n != EF_NATURE && x->owner_n != 0) any_router_tile = 1;
     }
+    w->cost_gen = 0;
     for (int k = 0; k < g->player_count; k++) {
         int32_t p = g->players[k].id;
         if (p == EF_NATURE) continue;
         uint32_t moves;
         EF_TRY(ef_route_movements(g, t, p, &moves));
+        if (!any_router_tile) continue;
         int32_t nr = 0, nc = 0;
-        for (int i = 0; i < g->tile_count; i++) {
+        for (int i = 0; i < tc; i++) {
             const EfTile *x = &ef_ctiles(g)[i];
             if (x->owner_n != p || !x->has_improvement_n) continue;
             int has;
@@ -221,6 +353,41 @@ EF_BIG EfResult ef_update_routes(EfGame *g, const EfTables *t, EfRouteWork *w) {
             if (!has) continue;
             if (r->router_terrain != 0) w->routers[nr++] = i;
             if (x->improvement.kind_n == EF_CITY) w->cities[nc++] = i;
+        }
+        if (nr == 0) continue;
+        /* Precompute compact per-player tile flags & relation cache once (only when nr > 0). */
+        const EfPlayer *pl = &g->players[k];
+        w->rel_len = 0;
+        for (int q = 0; q < pl->relations_len && q < EF_MAX_PLAYERS; q++) {
+            w->rel_id[w->rel_len] = pl->relation_ids[q];
+            w->rel_st[w->rel_len] = pl->relations[q].state;
+            w->rel_len++;
+        }
+        w->cached_can_embark = -1;
+        w->cur_player = p;
+        for (int i = 0; i < tc; i++) {
+            const EfTile *x = &ef_ctiles(g)[i];
+            uint8_t f = 0;
+            if (ef_tile_explored(x, p)) f |= 1u;
+            int32_t ter = x->terrain_n;
+            int is_w = ef_water_terrain(ter);
+            int wet = ef_wetland(x);
+            if (is_w) f |= 8u;
+            else if (!wet && (ter == EF_FIELD || ter == EF_MOUNTAIN || ter == EF_FOREST || ter == EF_ICE)) f |= 16u;
+            if (wet) f |= 32u;
+            uint8_t s5 = (uint8_t)(x->has_road_n != 0 ? 1u : 0u);
+            if (x->has_route_n) s5 |= 2u;
+            if (x->has_improvement_n) {
+                int32_t ik = x->improvement.kind_n;
+                if (ef_improvement_has(t, ik, EF_AB_BRIDGE)) f |= 2u;
+                if (ik == EF_BRIDGE) { f |= 4u; s5 |= 1u; }
+                if (ef_improvement_has(t, ik, EF_AB_EMBARK)) f |= 64u;
+                if (ik == EF_CITY) { f |= 128u; s5 |= 1u; }
+            }
+            w->tile_flags[i] = f;
+            w->tile_step5[i] = s5;
+            w->tile_owner[i] = x->owner_n;
+            w->tile_terrain[i] = (uint8_t)(ter >= 0 && ter < 256 ? ter : 0);
         }
         for (int n = 0; n < nr; n++) {
             int32_t origin = w->routers[n];
@@ -325,27 +492,87 @@ EF_FN uint32_t ef_dequeues_at_most(EfConnectWork *w, int32_t tiles) {
     return total;
 }
 
-/* routes.rs replay: the game's queue, entry by entry, up to its cap */
+/* routes.rs replay: the game's queue, entry by entry, up to its cap.
+ * Fast path for tiles <= 256 keeps visited/waiting/dead in 256-bit register bitsets, skips
+ * already-saturated nodes (all neighbors visited), and fast-forwards the frozen tail once
+ * size >= EF_DEQUEUE_CAP - (k + 1) (where no further pushes can ever occur). */
 EF_FN EfResult ef_replay(EfConnectWork *w, int32_t tiles, int32_t start) {
+    const uint32_t qmask = (uint32_t)(EF_CONNECTION_QUEUE - 1);
+    if (tiles <= 256) {
+        uint64_t vis[4] = { 0, 0, 0, 0 };
+        uint64_t wait[4] = { 0, 0, 0, 0 };
+        uint64_t dead[4] = { 0, 0, 0, 0 };
+        wait[start >> 6] |= 1ull << (start & 63);
+        int32_t unvisited_waiting = 1;
+        uint32_t head = 0, tail = 1, size = 1;
+        w->queue[0] = (uint16_t)start;
+        for (uint32_t k = 0; k < EF_DEQUEUE_CAP; k++) {
+            if (size == 0u) break;
+            int32_t i = (int32_t)w->queue[head];
+            head = (head + 1u) & qmask;
+            size -= 1u;
+            uint64_t ibit = 1ull << (i & 63);
+            if ((vis[i >> 6] & ibit) == 0ull) {
+                vis[i >> 6] |= ibit;
+                unvisited_waiting -= 1;
+            }
+            if ((dead[i >> 6] & ibit) == 0ull) {
+                uint32_t rem = EF_DEQUEUE_CAP - (k + 1u);
+                if (size >= rem) {
+                    /* Queue tail is frozen: no future pop can push anything; mark remaining entries visited. */
+                    for (uint32_t j = 0; j < size; j++) {
+                        int32_t u = (int32_t)w->queue[(head + j) & qmask];
+                        vis[u >> 6] |= 1ull << (u & 63);
+                    }
+                    break;
+                }
+                int pushed = 0, hit_cap = 0;
+                int len = (int)w->lens[i];
+                for (int q = 0; q < len; q++) {
+                    int32_t n = (int32_t)w->lists[i][q];
+                    uint64_t nbit = 1ull << (n & 63);
+                    if ((vis[n >> 6] & nbit) == 0ull) {
+                        if (size >= rem) { hit_cap = 1; break; }
+                        if (size >= EF_CONNECTION_QUEUE) return ef_err(EF_ERR_CONNECTION_QUEUE_FULL, 0);
+                        w->queue[tail] = (uint16_t)n;
+                        tail = (tail + 1u) & qmask;
+                        size += 1u;
+                        pushed = 1;
+                        if ((wait[n >> 6] & nbit) == 0ull) {
+                            wait[n >> 6] |= nbit;
+                            unvisited_waiting += 1;
+                        }
+                    }
+                }
+                if (!pushed && !hit_cap) dead[i >> 6] |= ibit;
+            }
+            if (unvisited_waiting == 0) break;
+        }
+        for (int i = 0; i < tiles; i++) w->visited[i] = (uint8_t)((vis[i >> 6] >> (i & 63)) & 1ull);
+        return ef_ok();
+    }
     for (int i = 0; i < tiles; i++) { w->visited[i] = 0; w->waiting[i] = 0; }
     w->waiting[start] = 1;
     int32_t unvisited_waiting = 1;
-    int32_t head = 0, tail = 0, size = 0;
-    w->queue[tail] = (uint16_t)start; tail = (tail + 1) % EF_CONNECTION_QUEUE; size = 1;
+    uint32_t head = 0, tail = 1, size = 1;
+    w->queue[0] = (uint16_t)start;
     for (uint32_t k = 0; k < EF_DEQUEUE_CAP; k++) {
-        if (size == 0) break;
-        int32_t i = w->queue[head]; head = (head + 1) % EF_CONNECTION_QUEUE; size -= 1;
+        if (size == 0u) break;
+        int32_t i = (int32_t)w->queue[head];
+        head = (head + 1u) & qmask;
+        size -= 1u;
         if (!w->visited[i]) { w->visited[i] = 1; unvisited_waiting -= 1; }
+        uint32_t rem = EF_DEQUEUE_CAP - (k + 1u);
+        if (size >= rem) {
+            for (uint32_t j = 0; j < size; j++) w->visited[w->queue[(head + j) & qmask]] = 1;
+            break;
+        }
         for (int q = 0; q < w->lens[i]; q++) {
             int32_t n = w->lists[i][q];
             if (!w->visited[n]) {
-                /* Modified for the v5 evaluation. After pop k there are only
-                 * EF_DEQUEUE_CAP - (k + 1) pops left. In this FIFO every further
-                 * entry is beyond the game's limit. Keep the exact readable prefix,
-                 * including duplicates, without changing the order of visits. */
-                if ((uint32_t)size >= EF_DEQUEUE_CAP - (k + 1u)) break;
+                if (size >= rem) break;
                 if (size >= EF_CONNECTION_QUEUE) return ef_err(EF_ERR_CONNECTION_QUEUE_FULL, 0);
-                w->queue[tail] = (uint16_t)n; tail = (tail + 1) % EF_CONNECTION_QUEUE; size += 1;
+                w->queue[tail] = (uint16_t)n; tail = (tail + 1u) & qmask; size += 1u;
                 if (!w->waiting[n]) { w->waiting[n] = 1; unvisited_waiting += 1; }
             }
         }

@@ -65,8 +65,7 @@ EF_FN int ef_menu_cap_ok(int32_t cap) {
 
 EF_FN void ef_menu_clear(EfMenu *m) {
     m->len = 0;
-    int16_t *seen = EF_SEEN(m);
-    for (int32_t k = 0; k < 2 * m->cap; k++) seen[k] = -1;
+    memset(EF_SEEN(m), 0xff, 2u * (size_t)m->cap * sizeof(int16_t));
 }
 
 /* an empty list of capacity `cap` in memory of ef_menu_size(cap) bytes */
@@ -87,13 +86,26 @@ EF_FN uint32_t ef_row_hash(const EfRow *r) {
  * options, the shared move context and the flood's arrays */
 typedef struct {
     uint64_t limited[EF_MAX_TILES];
+    uint64_t has_upgrade_from;
     int32_t have_limited;
     int32_t unlocked_len, options_len, have_unlocked, have_mover;
+    int32_t manual_len, has_ice;
+    int32_t have_home_count, freelance_len;
+    uint32_t cost_gen;
+    int32_t any_on_imp;
     int32_t unlocked[EF_MAX_UNLOCKED];
+    int32_t manual_idx[EF_MAX_UNLOCKED];
     int32_t option_kind[EF_MAX_IMPROVEMENTS], option_cost[EF_MAX_IMPROVEMENTS], option_freelance[EF_MAX_IMPROVEMENTS];
     EfMover mover;
     int32_t costs[EF_MAX_TILES];
+    uint32_t cost_stamp[EF_MAX_TILES];
     int32_t queue[EF_FLOOD_QUEUE];
+    int32_t home_count[EF_MAX_TILES];
+    int32_t option_on_imp[EF_MAX_IMPROVEMENTS];
+    int32_t option_has_error[EF_MAX_IMPROVEMENTS];
+    uint32_t option_res_mask[EF_MAX_IMPROVEMENTS];
+    uint32_t option_ter_mask[EF_MAX_IMPROVEMENTS];
+    int32_t option_freelance_idx[EF_MAX_IMPROVEMENTS];
 } EfMenuWork;
 
 EF_FN EfResult ef_row(const EfGame *g, EfMenu *m, int32_t kind, EfXy source, EfXy target, int32_t option, int32_t opponent,
@@ -159,8 +171,21 @@ EF_FN EfResult ef_resign_row(const EfGame *g, EfMenu *m) {
     return g->seats == 2 ? ef_row(g, m, EF_K_RESIGN, EF_NO, EF_NO, -1, -1, -1) : ef_ok();
 }
 
+/* Precompute homed unit counts per tile once per menu (eliminates O(cities * units * tiles) scan). */
+EF_FN void ef_home_counts(const EfGame *g, EfMenuWork *w) {
+    for (int s = 0; s < g->tile_count; s++) w->home_count[s] = 0;
+    for (int s = 0; s < g->tile_count; s++) {
+        int32_t n = ef_ctiles(g)[s].unit_n;
+        if (n != EF_NONE) {
+            int32_t h = ef_tile_index(g, ef_cunits(g)[n].home);
+            if (h != EF_NONE) w->home_count[h]++;
+        }
+    }
+    w->have_home_count = 1;
+}
+
 /* menu.rs train_into */
-EF_BIG EfResult ef_train_rows(const EfGame *g, const EfTables *t, int32_t mover, int i, EfMenu *m) {
+EF_BIG EfResult ef_train_rows(const EfGame *g, const EfTables *t, int32_t mover, int i, EfMenuWork *w, EfMenu *m) {
     const EfTile *tile = &ef_ctiles(g)[i];
     if (tile->owner_n != mover || tile->unit_n != EF_NONE || !tile->has_improvement_n || tile->improvement.kind_n != EF_CITY)
         return ef_ok();
@@ -173,6 +198,7 @@ EF_BIG EfResult ef_train_rows(const EfGame *g, const EfTables *t, int32_t mover,
     int home = ruler && ruler->has_improvement_n && ruler->improvement.kind_n == EF_CITY;
     EfXy at = home ? ruler->coordinates : EF_NO;
     int32_t level = home ? ruler->improvement.level_n : 0;
+    int32_t home_idx = home ? ef_tile_index(g, at) : EF_NONE;
     for (int k = 0; k < p->available_tech_len; k++) {
         const int32_t *list;
         int32_t len;
@@ -200,9 +226,14 @@ EF_BIG EfResult ef_train_rows(const EfGame *g, const EfTables *t, int32_t mover,
             if (p->currency < u->cost) continue;
             if (!home) continue;
             int32_t count = 0;
-            for (int s = 0; s < g->tile_count; s++) {
-                int32_t n = ef_ctiles(g)[s].unit_n;
-                if (n != EF_NONE && ef_xy_eq(ef_cunits(g)[n].home, at)) count++;
+            if (home_idx != EF_NONE) {
+                if (!w->have_home_count) ef_home_counts(g, w);
+                count = w->home_count[home_idx];
+            } else {
+                for (int s = 0; s < g->tile_count; s++) {
+                    int32_t n = ef_ctiles(g)[s].unit_n;
+                    if (n != EF_NONE && ef_xy_eq(ef_cunits(g)[n].home, at)) count++;
+                }
             }
             if (count > level) continue;
             EF_TRY(ef_row(g, m, EF_K_TRAIN, EF_NO, tile->coordinates, id, -1, u->cost));
@@ -211,41 +242,66 @@ EF_BIG EfResult ef_train_rows(const EfGame *g, const EfTables *t, int32_t mover,
     return ef_ok();
 }
 
-/* menu.rs unlocked_improvements */
+/* menu.rs unlocked_improvements (also precomputes manual-improvement list and upgradable-from mask) */
 EF_BIG EfResult ef_unlocked_improvements(const EfGame *g, const EfTables *t, int32_t mover, EfMenuWork *w) {
     const EfPlayer *p;
     EF_TRY(ef_mover_player(g, mover, &p));
     const EfTechTree *tree;
     EF_TRY(ef_known_tribe(t, p, &tree));
     w->unlocked_len = 0;
+    w->manual_len = 0;
+    uint64_t up_mask = 0ull;
+    int up_ok = 1;
     for (int k = 0; k < p->available_tech_len; k++) {
         const int32_t *list;
         int32_t len;
         EF_TRY(ef_tech_unlocks(t, tree, p->available_tech[k], 0, &list, &len));
         for (int q = 0; q < len; q++) {
-            if (t->improvements[list[q]].hidden) continue;
+            int32_t kind = list[q];
+            if (t->improvements[kind].hidden) continue;
             if (w->unlocked_len >= EF_MAX_UNLOCKED) return ef_err(EF_ERR_UNLOCKED_FULL, 0);
-            w->unlocked[w->unlocked_len++] = list[q];
+            w->unlocked[w->unlocked_len++] = kind;
+            if (ef_has(t->improvements[kind].abilities, EF_AB_MANUAL))
+                w->manual_idx[w->manual_len++] = kind;
+        }
+        if (up_ok && p->available_tech[k] >= 0 && p->available_tech[k] < t->tech_count) {
+            const int32_t *ulist;
+            int32_t ulen;
+            if (ef_tech_unlocks(t, tree, p->available_tech[k], 1, &ulist, &ulen).code == EF_OK) {
+                for (int q = 0; q < ulen; q++) {
+                    int32_t uf = t->units[ulist[q]].upgrades_from;
+                    if (uf >= 0 && uf < 64) up_mask |= 1ull << (uint32_t)uf;
+                    else if (uf >= 64) up_ok = 0;
+                }
+            } else {
+                up_ok = 0;
+            }
         }
     }
+    w->has_upgrade_from = up_ok ? up_mask : ~0ull;
     for (int n = 0; n < p->tasks_len; n++) {
         if (!p->tasks[n].completed) continue;
         int32_t kind = p->tasks[n].kind;
         if (kind < 0 || kind >= EF_TASK_KIND_COUNT) return ef_err(EF_ERR_INVARIANT, __LINE__);
         if (t->task_unlocks_error[kind]) return ef_err(EF_ERR_TABLE, t->task_unlocks_error[kind] - 1);
         for (int q = 0; q < t->task_unlocks_len[kind]; q++) {
+            int32_t ik = t->task_unlocks[kind][q];
             if (w->unlocked_len >= EF_MAX_UNLOCKED) return ef_err(EF_ERR_UNLOCKED_FULL, 0);
-            w->unlocked[w->unlocked_len++] = t->task_unlocks[kind][q];
+            w->unlocked[w->unlocked_len++] = ik;
+            if (ef_has(t->improvements[ik].abilities, EF_AB_MANUAL))
+                w->manual_idx[w->manual_len++] = ik;
         }
     }
     return ef_ok();
 }
 
 /* menu.rs build_options */
-EF_FN EfResult ef_build_options(const EfGame *g, const EfTables *t, int32_t mover, EfMenuWork *w) {
+EF_FN EfResult ef_build_options(const EfGame *g, const EfTables *t, int32_t mover, EfMask abilities, EfMenuWork *w) {
     const EfPlayer *p;
     EF_TRY(ef_mover_player(g, mover, &p));
     w->options_len = 0;
+    w->freelance_len = 0;
+    w->any_on_imp = 0;
     for (int k = 0; k < w->unlocked_len; k++) {
         int32_t kind = w->unlocked[k];
         const EfImprovementData *d = &t->improvements[kind];
@@ -253,9 +309,45 @@ EF_FN EfResult ef_build_options(const EfGame *g, const EfTables *t, int32_t move
         if (ef_has(d->abilities, EF_AB_MANUAL) || d->hidden || p->currency < cost
             || ef_contains(w->option_kind, w->options_len, kind))
             continue;
-        w->option_kind[w->options_len] = kind;
-        w->option_cost[w->options_len] = cost;
-        w->option_freelance[w->options_len] = ef_has(d->abilities, EF_AB_FREELANCE);
+        if (ef_has(d->abilities, EF_AB_UNIQUE) && ef_contains(p->built_unique, p->built_unique_len, kind))
+            continue;
+        int32_t idx = w->options_len;
+        int freelance = ef_has(d->abilities, EF_AB_FREELANCE);
+        w->option_kind[idx] = kind;
+        w->option_cost[idx] = cost;
+        w->option_freelance[idx] = freelance;
+        if (freelance) w->option_freelance_idx[w->freelance_len++] = idx;
+        int on_imp = (kind == EF_ROAD || ef_has(d->abilities, EF_AB_DISCRETE)) ? 1 : 0;
+        w->option_on_imp[idx] = on_imp;
+        w->any_on_imp |= on_imp;
+        int has_err = 0;
+        for (int j = 0; j < d->creates_len; j++)
+            if (d->creates[j].effect_kind_error || d->creates[j].resource_error) has_err = 1;
+        uint32_t rmask = 0, tmask = 0;
+        int has_res = 0, has_ter = 0;
+        for (int j = 0; j < d->requirement_len; j++) {
+            const EfNames *r = &d->requirements[j];
+            if (r->resource_error || r->terrain_error) { has_err = 1; break; }
+            if (r->resource != EF_NONE && r->resource != 0) {
+                has_res = 1;
+                if (r->resource >= 0 && r->resource < 32) rmask |= 1u << (uint32_t)r->resource;
+                else has_err = 1;
+            }
+            if (r->terrain != EF_NONE && r->terrain != 0) {
+                has_ter = 1;
+                if (r->terrain >= 0 && r->terrain < 32) {
+                    tmask |= 1u << (uint32_t)r->terrain;
+                    if (r->terrain == 3 && ef_has(abilities, EF_AB_TREEHOUSE)) tmask |= 1u << (uint32_t)EF_FOREST;
+                    if (r->terrain == 3 && kind != 3 && kind != 17 && kind != 52 && kind != 14 && ef_has(abilities, EF_AB_PONTOON))
+                        tmask |= (1u << (uint32_t)EF_WATER) | (1u << (uint32_t)EF_OCEAN);
+                } else {
+                    has_err = 1;
+                }
+            }
+        }
+        w->option_has_error[idx] = has_err;
+        w->option_res_mask[idx] = (!has_err && has_res) ? rmask : 0u;
+        w->option_ter_mask[idx] = (!has_err && has_ter) ? tmask : 0u;
         w->options_len++;
     }
     return ef_ok();
@@ -302,9 +394,11 @@ EF_BIG EfResult ef_meets_adjacency(const EfGame *g, const EfTile *tile, const Ef
  * the other tiles it rules within 2 of it. The test asks whether such a tile holds the kind
  * around the candidate's ruling city; one pass over the board answers it for every city. */
 EF_FN void ef_limited_kinds(const EfGame *g, EfMenuWork *w) {
+    int has_ice = 0;
     for (int i = 0; i < g->tile_count; i++) w->limited[i] = 0;
     for (int i = 0; i < g->tile_count; i++) {
         const EfTile *o = &ef_ctiles(g)[i];
+        if (o->terrain_n == EF_ICE) has_ice = 1;
         if (!o->has_improvement_n || o->improvement.kind_n < 0 || o->improvement.kind_n >= 64) continue;
         EfXy city = o->ruling_city;
         int32_t c = ef_tile_index(g, city);
@@ -313,6 +407,7 @@ EF_FN void ef_limited_kinds(const EfGame *g, EfMenuWork *w) {
         if (dx < -2 || dx > 2 || dy < -2 || dy > 2) continue;
         w->limited[c] |= 1ull << o->improvement.kind_n;
     }
+    w->has_ice = has_ice;
     w->have_limited = 1;
 }
 
@@ -407,12 +502,66 @@ EF_BIG EfResult ef_can_build(const EfGame *g, const EfTables *t, int32_t mover, 
     return ef_meets_adjacency(g, tile, d, ok);
 }
 
+#ifdef __cplusplus
+static_assert(EF_MAX_IMPROVEMENTS <= 64, "build option masks fit uint64_t");
+#else
+_Static_assert(EF_MAX_IMPROVEMENTS <= 64, "build option masks fit uint64_t");
+#endif
+
+/* Bitmask of buildable option indices k in 0..w->options_len-1 on tile i (read-only). */
+EF_BIG EfResult ef_build_tile_mask(const EfGame *g, const EfTables *t, int32_t mover, int i, const EfMenuWork *w,
+                                   EfMask abilities, uint64_t *mask_out) {
+    *mask_out = 0ull;
+    const EfTile *tile = &ef_ctiles(g)[i];
+    if (!ef_tile_explored(tile, mover)) return ef_ok();
+    int own = tile->owner_n == mover;
+    if (!own && (tile->owner_n != 0 || w->freelance_len == 0)) return ef_ok();
+    int has_imp = tile->has_improvement_n != 0;
+    if (has_imp && !w->any_on_imp) return ef_ok();
+    uint32_t rbit = (tile->has_resource_n && tile->resource_n >= 0 && tile->resource_n < 32)
+                        ? (1u << (uint32_t)tile->resource_n) : 0u;
+    int plain_ter = tile->effects_len_n == 0 && tile->terrain_n >= 0 && tile->terrain_n < 32;
+    uint32_t tbit = plain_ter ? (1u << (uint32_t)tile->terrain_n) : 0u;
+    int count = own ? w->options_len : w->freelance_len;
+    uint64_t mask = 0ull;
+    for (int j = 0; j < count; j++) {
+        int k = own ? j : w->option_freelance_idx[j];
+        if (has_imp && !w->option_on_imp[k]) continue;
+        uint32_t rmask = w->option_res_mask[k];
+        if (rmask && (rmask & rbit) == 0u) continue;
+        if (plain_ter) {
+            uint32_t tmask = w->option_ter_mask[k];
+            if (tmask && (tmask & tbit) == 0u) continue;
+        }
+        int ok;
+        EF_TRY(ef_can_build(g, t, mover, tile, w->option_kind[k], abilities, w, &ok));
+        if (ok) mask |= 1ull << (uint32_t)k;
+    }
+    *mask_out = mask;
+    return ef_ok();
+}
+
 /* menu.rs build_with */
 EF_FN EfResult ef_build_rows(const EfGame *g, const EfTables *t, int32_t mover, int i, const EfMenuWork *w, EfMask abilities,
                              EfMenu *m) {
     const EfTile *tile = &ef_ctiles(g)[i];
-    for (int k = 0; k < w->options_len; k++) {
-        if (tile->owner_n != mover && !w->option_freelance[k]) continue;
+    int own = tile->owner_n == mover;
+    if (!own && tile->owner_n != 0) return ef_ok();
+    int has_imp = tile->has_improvement_n != 0;
+    uint32_t rbit = (tile->has_resource_n && tile->resource_n >= 0 && tile->resource_n < 32)
+                        ? (1u << (uint32_t)tile->resource_n) : 0u;
+    int plain_ter = tile->effects_len_n == 0 && tile->terrain_n >= 0 && tile->terrain_n < 32;
+    uint32_t tbit = plain_ter ? (1u << (uint32_t)tile->terrain_n) : 0u;
+    int count = own ? w->options_len : w->freelance_len;
+    for (int j = 0; j < count; j++) {
+        int k = own ? j : w->option_freelance_idx[j];
+        if (has_imp && !w->option_on_imp[k]) continue;
+        uint32_t rmask = w->option_res_mask[k];
+        if (rmask && (rmask & rbit) == 0u) continue;
+        if (plain_ter) {
+            uint32_t tmask = w->option_ter_mask[k];
+            if (tmask && (tmask & tbit) == 0u) continue;
+        }
         int ok;
         EF_TRY(ef_can_build(g, t, mover, tile, w->option_kind[k], abilities, w, &ok));
         if (ok) EF_TRY(ef_row(g, m, EF_K_BUILD, EF_NO, tile->coordinates, w->option_kind[k], -1, w->option_cost[k]));
@@ -491,17 +640,23 @@ EF_BIG EfResult ef_unit_rows(const EfGame *g, const EfTables *t, int32_t mover, 
     const EfUnitData *sd = ef_unit_data(t, selected->kind_n);
     if (!sd) return ef_err(EF_ERR_UNKNOWN_UNIT_KIND, 0);
     if (!ef_has(sd->abilities, EF_AB_STATIC) && !sd->hidden) {
-        int32_t limit = 3 ^ ef_player_ability(g, t, selected->owner_n, EF_AB_DISCIPLINE);
+        int32_t disc = (selected->owner_n == mover)
+                           ? (ef_has(abilities, EF_AB_DISCIPLINE) ? 1 : 0)
+                           : ef_player_ability(g, t, selected->owner_n, EF_AB_DISCIPLINE);
+        int32_t limit = 3 ^ disc;
         if (limit > 0 && selected->xp_n >= limit && selected->promotion_level_n == 0)
             EF_TRY(ef_row(g, m, EF_K_PROMOTE, c, EF_NO, -1, -1, -1));
     }
-    int freeze;
-    EF_TRY(ef_can_freeze_area(g, t, u, &freeze));
-    if (freeze) EF_TRY(ef_row(g, m, EF_K_FREEZE_AREA, c, EF_NO, -1, -1, -1));
+    if (ef_has(d->abilities, EF_AB_FREEZEAREA)) {
+        int freeze;
+        EF_TRY(ef_can_freeze_area(g, t, u, &freeze));
+        if (freeze) EF_TRY(ef_row(g, m, EF_K_FREEZE_AREA, c, EF_NO, -1, -1, -1));
+    }
     /* the game's candidate carries the command's `what` field, 0 until displayed */
-    if (ef_can_break_ice(g, t, u)) EF_TRY(ef_row(g, m, EF_K_BREAK_ICE, c, EF_NO, 0, -1, -1));
+    if (w->has_ice && ef_can_break_ice(g, t, u)) EF_TRY(ef_row(g, m, EF_K_BREAK_ICE, c, EF_NO, 0, -1, -1));
     const EfPlayer *p;
-    if (!ef_has(d->abilities, EF_AB_GROW)) {
+    if (!ef_has(d->abilities, EF_AB_GROW)
+        && (u->kind_n < 0 || u->kind_n >= 64 || ((w->has_upgrade_from >> (uint32_t)u->kind_n) & 1ull))) {
         EF_TRY(ef_mover_player(g, mover, &p));
         int territory = tile->owner_n == mover || (tile->owner_n != 0 && rel == EF_PEACE);
         int32_t ups[EF_MAX_UNIT_KINDS], n;
@@ -514,17 +669,17 @@ EF_BIG EfResult ef_unit_rows(const EfGame *g, const EfTables *t, int32_t mover, 
     if (can_move && !u->attacked_n && leader && ef_has(abilities, EF_AB_DISBAND))
         EF_TRY(ef_row(g, m, EF_K_DISBAND, c, EF_NO, -1, -1, -1));
     /* Boost and Swarm: a unit that can move, with someone to boost */
-    if (can_move && ef_mover(g) == mover && ef_boost_options(g, mover, c, 0) > 0) {
+    if (can_move && (ef_has(d->abilities, EF_AB_BOOST) || ef_has(d->abilities, EF_AB_SWARM))
+        && ef_mover(g) == mover && ef_boost_options(g, mover, c, 0) > 0) {
         if (ef_has(d->abilities, EF_AB_BOOST)) EF_TRY(ef_row(g, m, EF_K_BOOST, c, EF_NO, -1, -1, -1));
         if (ef_has(d->abilities, EF_AB_SWARM)) EF_TRY(ef_row(g, m, EF_K_SWARM, c, EF_NO, -1, -1, -1));
     }
     if (ef_can_explode(g, t, u)) EF_TRY(ef_row(g, m, EF_K_EXPLODE, c, EF_NO, -1, -1, -1));
-    if (can_attack && !u->moved_n && !frozen) {
+    if (can_attack && !u->moved_n && !frozen && w->manual_len > 0) {
         EF_TRY(ef_mover_player(g, mover, &p));
-        for (int k = 0; k < w->unlocked_len; k++) {
-            int32_t kind = w->unlocked[k];
+        for (int k = 0; k < w->manual_len; k++) {
+            int32_t kind = w->manual_idx[k];
             const EfImprovementData *x = &t->improvements[kind];
-            if (!ef_has(x->abilities, EF_AB_MANUAL)) continue;
             int ok;
             EF_TRY(ef_can_build(g, t, mover, tile, kind, abilities, w, &ok));
             if (!ok) continue;
@@ -532,10 +687,12 @@ EF_BIG EfResult ef_unit_rows(const EfGame *g, const EfTables *t, int32_t mover, 
             if (p->currency >= cost) EF_TRY(ef_row(g, m, EF_K_BUILD, EF_NO, c, kind, -1, cost));
         }
     }
-    int32_t clear[2];
-    ef_clear_options(g, t, mover, u, tile, can_move, can_attack, clear);
-    for (int k = 0; k < 2; k++)
-        if (clear[k] >= 0) EF_TRY(ef_row(g, m, EF_K_CLEAR_TILE_EFFECT, c, EF_NO, clear[k], -1, -1));
+    if (tile->effects_len_n > 0) {
+        int32_t clear[2];
+        ef_clear_options(g, t, mover, u, tile, can_move, can_attack, clear);
+        for (int k = 0; k < 2; k++)
+            if (clear[k] >= 0) EF_TRY(ef_row(g, m, EF_K_CLEAR_TILE_EFFECT, c, EF_NO, clear[k], -1, -1));
+    }
     return ef_ok();
 }
 
@@ -548,6 +705,8 @@ EF_BIG EfResult ef_move_rows(const EfGame *g, const EfTables *t, int32_t mover, 
     if (unit->owner_n != mover || unit->moved_n || ef_unit_effect(g, unit, EF_FROZEN)) return ef_ok();
     if (!w->have_mover) {
         EF_TRY(ef_mover_context(g, t, mover, &w->mover));
+        for (int k = 0; k < g->tile_count; k++) w->cost_stamp[k] = 0;
+        w->cost_gen = 0;
         w->have_mover = 1;
     }
     EfProfile s;
@@ -565,25 +724,125 @@ EF_BIG EfResult ef_move_rows(const EfGame *g, const EfTables *t, int32_t mover, 
         }
     }
     if (unit->leader != 0 || range == 0) return ef_ok();
-    for (int k = 0; k < g->tile_count; k++) w->costs[k] = -1;
+    uint32_t gen = ++w->cost_gen;
     int32_t first = ef_profile_index(&s, unit->coordinates);
+    w->cost_stamp[first] = gen;
     w->costs[first] = 0;
     int head = 0, tail = 1;
     w->queue[0] = first;
     int32_t limit = range * 10;
+    int can_road = !s.creep && !s.aquatic;
     while (head < tail) {
         int32_t cur = w->queue[head++];
         int32_t cost = w->costs[cur];
+        const EfTile *ct = &ef_ctiles(g)[cur];
+        int cur_road = can_road && ef_road_tile(ct);
         int32_t next[8];
-        int n = ef_open_neighbours(&s, cur, ef_ctiles(g)[cur].coordinates, next);
+        int n = ef_open_neighbours(&s, cur, ct->coordinates, next);
         for (int k = 0; k < n; k++) {
-            int32_t candidate = cost + ef_profile_step_cost(&s, &ef_ctiles(g)[next[k]], &ef_ctiles(g)[cur]);
-            int32_t old = w->costs[next[k]];
+            int32_t nxt = next[k];
+            const EfTile *nt = &ef_ctiles(g)[nxt];
+            int32_t old = (w->cost_stamp[nxt] == gen) ? w->costs[nxt] : -1;
+            int32_t min_step = (cur_road && nt->terrain_n != EF_ICE && ef_road_tile(nt))
+                                   ? 5
+                                   : ((s.glide && nt->terrain_n == EF_ICE) ? 9 : 10);
+            if (cost + min_step >= limit) {
+                if (old < 0) {
+                    w->cost_stamp[nxt] = gen;
+                    w->costs[nxt] = limit;
+                    if (ef_profile_can_finish(&s, nt))
+                        EF_TRY(ef_row(g, m, EF_K_MOVE, tile->coordinates, nt->coordinates, -1, -1, -1));
+                }
+                continue;
+            }
+            int32_t candidate = cost + ef_profile_step_cost(&s, nt, ct);
             if (old >= 0 && old <= candidate) continue;
-            w->costs[next[k]] = candidate;
-            if (old < 0 && ef_profile_can_finish(&s, &ef_ctiles(g)[next[k]]))
-                EF_TRY(ef_row(g, m, EF_K_MOVE, tile->coordinates, ef_ctiles(g)[next[k]].coordinates, -1, -1, -1));
-            if (candidate < limit && tail < EF_FLOOD_QUEUE) w->queue[tail++] = next[k];
+            w->cost_stamp[nxt] = gen;
+            w->costs[nxt] = candidate;
+            if (old < 0 && ef_profile_can_finish(&s, nt))
+                EF_TRY(ef_row(g, m, EF_K_MOVE, tile->coordinates, nt->coordinates, -1, -1, -1));
+            if (candidate < limit && tail < EF_FLOOD_QUEUE) w->queue[tail++] = nxt;
+        }
+    }
+    return ef_ok();
+}
+
+/* Read-only move flood for boards with <= 256 tiles (11x11, 14x14, 16x16); requires mover->guarded[0..n)
+ * to be precomputed (1 or 2) so no lane writes to mover. Sets *need_fallback = 1 on rare queue/limit overflow. */
+EF_BIG EfResult ef_move_unit_256(const EfGame *g, const EfTables *t, int32_t mover_id, EfMover *mover, int i,
+                                 uint64_t reach[4], int *need_fallback) {
+    reach[0] = 0ull;
+    reach[1] = 0ull;
+    reach[2] = 0ull;
+    reach[3] = 0ull;
+    *need_fallback = 0;
+    const EfTile *tile = &ef_ctiles(g)[i];
+    if (tile->unit_n == EF_NONE) return ef_ok();
+    const EfUnit *unit = &ef_cunits(g)[tile->unit_n];
+    if (unit->owner_n != mover_id || unit->moved_n || ef_unit_effect(g, unit, EF_FROZEN)) return ef_ok();
+    EfProfile s;
+    int32_t range;
+    EF_TRY(ef_profile_with(g, t, unit, mover, &s, &range));
+    if (range == 0) return ef_ok();
+    if (unit->follower != 0) {
+        int32_t f = ef_find_unit(g, unit->follower);
+        if (f != EF_NONE) {
+            EfProfile fs;
+            int32_t follower_range;
+            EF_TRY(ef_profile_with(g, t, &ef_cunits(g)[f], mover, &fs, &follower_range));
+            if (follower_range < range) range = follower_range;
+        }
+    }
+    if (unit->leader != 0 || range == 0) return ef_ok();
+    int32_t limit = range * 10;
+    if (g->tile_count > 256 || limit >= 255 || limit < 0) {
+        *need_fallback = 1;
+        return ef_ok();
+    }
+    uint8_t l_costs[256];
+    uint8_t l_queue[256];
+    memset(l_costs, 0xff, (size_t)g->tile_count);
+    int32_t first = ef_profile_index(&s, unit->coordinates);
+    if (first < 0 || first >= g->tile_count) {
+        *need_fallback = 1;
+        return ef_ok();
+    }
+    l_costs[first] = 0u;
+    l_queue[0] = (uint8_t)first;
+    int head = 0, tail = 1;
+    int can_road = !s.creep && !s.aquatic;
+    while (head < tail) {
+        int32_t cur = (int32_t)l_queue[head++];
+        int32_t cost = (int32_t)l_costs[cur];
+        const EfTile *ct = &ef_ctiles(g)[cur];
+        int cur_road = can_road && ef_road_tile(ct);
+        int32_t next[8];
+        int nn = ef_open_neighbours(&s, cur, ct->coordinates, next);
+        for (int k = 0; k < nn; k++) {
+            int32_t nxt = next[k];
+            const EfTile *nt = &ef_ctiles(g)[nxt];
+            int32_t old = (l_costs[nxt] == 255u) ? -1 : (int32_t)l_costs[nxt];
+            int32_t min_step = (cur_road && nt->terrain_n != EF_ICE && ef_road_tile(nt))
+                                   ? 5
+                                   : ((s.glide && nt->terrain_n == EF_ICE) ? 9 : 10);
+            if (cost + min_step >= limit) {
+                if (old < 0) {
+                    l_costs[nxt] = (uint8_t)limit;
+                    if (ef_profile_can_finish(&s, nt)) reach[(uint32_t)nxt >> 6] |= 1ull << ((uint32_t)nxt & 63u);
+                }
+                continue;
+            }
+            int32_t candidate = cost + ef_profile_step_cost(&s, nt, ct);
+            if (old >= 0 && old <= candidate) continue;
+            l_costs[nxt] = (uint8_t)(candidate < limit ? candidate : limit);
+            if (old < 0 && ef_profile_can_finish(&s, nt)) reach[(uint32_t)nxt >> 6] |= 1ull << ((uint32_t)nxt & 63u);
+            if (candidate < limit) {
+                if (tail >= 256) {
+                    *need_fallback = 1;
+                    return ef_ok();
+                }
+                l_queue[tail++] = (uint8_t)nxt;
+            }
         }
     }
     return ef_ok();
@@ -593,6 +852,33 @@ EF_BIG EfResult ef_move_rows(const EfGame *g, const EfTables *t, int32_t mover, 
 EF_FN const EfUnit *ef_visible_root(const EfGame *g, const EfTile *tile, int32_t viewer) {
     const EfUnit *u = ef_visible_unit(g, tile, viewer);
     return u && u->health_n != 0 && !u->is_temporary_explorer_n ? u : 0;
+}
+
+/* Read-only attack target discovery + battle validation for one unit (warp-parallel friendly). */
+EF_BIG EfResult ef_attack_unit_targets(const EfGame *g, const EfTables *t, int32_t mover, int i, EfTargets *targets) {
+    targets->len = 0;
+    const EfTile *tile = &ef_ctiles(g)[i];
+    if (tile->unit_n == EF_NONE) return ef_ok();
+    const EfUnit *unit = &ef_cunits(g)[tile->unit_n];
+    if (unit->owner_n != mover || unit->attacked_n || ef_unit_effect(g, unit, EF_FROZEN)) return ef_ok();
+    const EfUnitData *d = ef_unit_data(t, unit->kind_n);
+    if (unit->moved_n) {
+        if (!d) return ef_err(EF_ERR_UNKNOWN_UNIT_KIND, 0);
+        if (!ef_has(d->abilities, EF_AB_DASH)) return ef_ok();
+    }
+    if (!d) return ef_err(EF_ERR_UNKNOWN_UNIT_KIND, 0);
+    EF_TRY(ef_attack_options(g, t, unit, d->range, 0, targets));
+    for (int k = 0; k < targets->len; k++) {
+        const EfTile *target = ef_tile_c(g, targets->at[k]);
+        const EfUnit *attacker = ef_visible_root(g, tile, mover);
+        const EfUnit *defender = attacker ? ef_visible_root(g, target, mover) : 0;
+        if (defender && defender->owner_n != mover) {
+            int32_t dealt, back;
+            int a, b;
+            EF_TRY(ef_battle(g, t, unit, defender, &dealt, &back, &a, &b));
+        }
+    }
+    return ef_ok();
 }
 
 /* combat.rs attacks_into; the preview's battle runs for its stops only */
@@ -747,9 +1033,8 @@ EF_FN void ef_sort_rows(EfMenu *m) {
         }
 }
 
-/* menu.rs menu, as the batch's sorted rows */
-EF_BIG EfResult ef_menu(const EfGame *g, const EfTables *t, EfMenuWork *w, EfMenu *m) {
-    ef_menu_clear(m);
+/* menu.rs menu, as the batch's sorted rows; caller must have cleared `m` (ef_menu_clear). */
+EF_BIG EfResult ef_menu_core(const EfGame *g, const EfTables *t, EfMenuWork *w, EfMenu *m) {
     int32_t mover = g->players[g->current_player_index].id;
     for (int k = g->triggers_len - 1; k >= 0; k--) {
         if (g->triggers[k].player != mover) continue;
@@ -767,23 +1052,33 @@ EF_BIG EfResult ef_menu(const EfGame *g, const EfTables *t, EfMenuWork *w, EfMen
     if (g->current_state != EF_STARTED) return ef_err(EF_ERR_MENU_PHASE, 0);
     if (g->actions_len != 0 || g->current_command != g->commands) return ef_ok();
     EfMask abilities = ef_player_abilities(g, t, mover);
+    int can_imp_act = ef_has(abilities, EF_AB_DESTROY) || ef_has(abilities, EF_AB_DECOMPOSE);
     w->have_unlocked = 0;
     w->have_mover = 0;
     w->have_limited = 0;
+    w->have_home_count = 0;
     for (int i = 0; i < g->tile_count; i++) {
-        if (!ef_tile_explored(&ef_ctiles(g)[i], mover)) continue;
-        EF_TRY(ef_train_rows(g, t, mover, i, m));
+        const EfTile *tile = &ef_ctiles(g)[i];
+        if (!ef_tile_explored(tile, mover)) continue;
+        if (tile->owner_n == mover && tile->unit_n == EF_NONE && tile->has_improvement_n && tile->improvement.kind_n == EF_CITY)
+            EF_TRY(ef_train_rows(g, t, mover, i, w, m));
         if (!w->have_unlocked) {
             EF_TRY(ef_unlocked_improvements(g, t, mover, w));
-            EF_TRY(ef_build_options(g, t, mover, w));
+            EF_TRY(ef_build_options(g, t, mover, abilities, w));
             ef_limited_kinds(g, w);
             w->have_unlocked = 1;
         }
-        EF_TRY(ef_build_rows(g, t, mover, i, w, abilities, m));
-        EF_TRY(ef_improvement_rows(g, t, mover, i, abilities, m));
-        EF_TRY(ef_unit_rows(g, t, mover, i, w, abilities, m));
-        EF_TRY(ef_move_rows(g, t, mover, i, w, m));
-        EF_TRY(ef_attack_rows(g, t, mover, i, m));
+        if (w->options_len > 0 && (!tile->has_improvement_n || w->any_on_imp)
+            && (tile->owner_n == mover || (tile->owner_n == 0 && w->freelance_len > 0)))
+            EF_TRY(ef_build_rows(g, t, mover, i, w, abilities, m));
+        if (can_imp_act && tile->has_improvement_n && tile->owner_n == mover)
+            EF_TRY(ef_improvement_rows(g, t, mover, i, abilities, m));
+        if (tile->unit_n != EF_NONE && ef_cunits(g)[tile->unit_n].owner_n == mover) {
+            const EfUnit *u = &ef_cunits(g)[tile->unit_n];
+            EF_TRY(ef_unit_rows(g, t, mover, i, w, abilities, m));
+            if (!u->moved_n) EF_TRY(ef_move_rows(g, t, mover, i, w, m));
+            if (!u->attacked_n) EF_TRY(ef_attack_rows(g, t, mover, i, m));
+        }
     }
     EF_TRY(ef_research_rows(g, t, mover, m));
     EF_TRY(ef_diplomacy_rows(g, t, mover, m));
@@ -793,6 +1088,12 @@ EF_BIG EfResult ef_menu(const EfGame *g, const EfTables *t, EfMenuWork *w, EfMen
     return ef_ok();
 }
 
+/* menu.rs menu, as the batch's sorted rows */
+EF_BIG EfResult ef_menu(const EfGame *g, const EfTables *t, EfMenuWork *w, EfMenu *m) {
+    ef_menu_clear(m);
+    return ef_menu_core(g, t, w, m);
+}
+
 /* The attack preview of each row of a finished list (an engine output;
  * combat.rs attacks_into), int16 x 4 per row: present, damage shown on the target, damage shown
  * on the attacker (-1: the lethal icon, or no retaliation), flags (EF_PREVIEW_*). Rows other
@@ -800,31 +1101,35 @@ EF_BIG EfResult ef_menu(const EfGame *g, const EfTables *t, EfMenuWork *w, EfMen
 #define EF_PREVIEW_KILLS 1
 #define EF_PREVIEW_DIES 2
 #define EF_PREVIEW_RETALIATION 4
+EF_FN EfResult ef_menu_preview_row(const EfGame *g, const EfTables *t, int32_t mover, const EfMenu *m, int32_t k,
+                                   int16_t out[4]) {
+    const EfRow *r = &EF_CROWS(m)[k];
+    for (int f = 0; f < 4; f++) out[f] = 0;
+    if (r->f[0] != EF_K_ATTACK) return ef_ok();
+    const EfTile *tile = &ef_ctiles(g)[r->f[1]];
+    const EfTile *target = &ef_ctiles(g)[r->f[2]];
+    if (tile->unit_n == EF_NONE) return ef_err(EF_ERR_INVARIANT, __LINE__);
+    const EfUnit *unit = &ef_cunits(g)[tile->unit_n];
+    const EfUnit *attacker = ef_visible_root(g, tile, mover);
+    const EfUnit *defender = attacker ? ef_visible_root(g, target, mover) : 0;
+    if (!defender || defender->owner_n == mover) return ef_ok();
+    int32_t dealt, back;
+    int a, b;
+    EF_TRY(ef_battle(g, t, unit, defender, &dealt, &back, &a, &b));
+    /* combat.rs shown: None (the lethal icon) when the damage reaches the health */
+    int kills = dealt >= (int32_t)defender->health_n;
+    int retaliation = back != -1;
+    int dies = retaliation && back >= (int32_t)unit->health_n;
+    out[0] = 1;
+    out[1] = kills ? (int16_t)-1 : (int16_t)ef_damage_shown(dealt); /* narrow: dealt < health <= UINT16_MAX, shown a tenth */
+    out[2] = !retaliation || dies ? (int16_t)-1 : (int16_t)ef_damage_shown(back); /* narrow: as above */
+    out[3] = (int16_t)((kills ? EF_PREVIEW_KILLS : 0) | (dies ? EF_PREVIEW_DIES : 0) | (retaliation ? EF_PREVIEW_RETALIATION : 0));
+    return ef_ok();
+}
+
 EF_BIG EfResult ef_menu_previews(const EfGame *g, const EfTables *t, const EfMenu *m, int16_t (*out)[4]) {
     int32_t mover = g->players[g->current_player_index].id;
-    for (int32_t k = 0; k < m->len; k++) {
-        const EfRow *r = &EF_CROWS(m)[k];
-        for (int f = 0; f < 4; f++) out[k][f] = 0;
-        if (r->f[0] != EF_K_ATTACK) continue;
-        const EfTile *tile = &ef_ctiles(g)[r->f[1]];
-        const EfTile *target = &ef_ctiles(g)[r->f[2]];
-        if (tile->unit_n == EF_NONE) return ef_err(EF_ERR_INVARIANT, __LINE__);
-        const EfUnit *unit = &ef_cunits(g)[tile->unit_n];
-        const EfUnit *attacker = ef_visible_root(g, tile, mover);
-        const EfUnit *defender = attacker ? ef_visible_root(g, target, mover) : 0;
-        if (!defender || defender->owner_n == mover) continue;
-        int32_t dealt, back;
-        int a, b;
-        EF_TRY(ef_battle(g, t, unit, defender, &dealt, &back, &a, &b));
-        /* combat.rs shown: None (the lethal icon) when the damage reaches the health */
-        int kills = dealt >= (int32_t)defender->health_n;
-        int retaliation = back != -1;
-        int dies = retaliation && back >= (int32_t)unit->health_n;
-        out[k][0] = 1;
-        out[k][1] = kills ? (int16_t)-1 : (int16_t)ef_damage_shown(dealt); /* narrow: dealt < health <= UINT16_MAX, shown a tenth */
-        out[k][2] = !retaliation || dies ? (int16_t)-1 : (int16_t)ef_damage_shown(back); /* narrow: as above */
-        out[k][3] = (int16_t)((kills ? EF_PREVIEW_KILLS : 0) | (dies ? EF_PREVIEW_DIES : 0) | (retaliation ? EF_PREVIEW_RETALIATION : 0));
-    }
+    for (int32_t k = 0; k < m->len; k++) EF_TRY(ef_menu_preview_row(g, t, mover, m, k, out[k]));
     return ef_ok();
 }
 

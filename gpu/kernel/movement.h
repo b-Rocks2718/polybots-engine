@@ -60,8 +60,8 @@ EF_FN void ef_drain_tile(EfTile *x) {
 
 /* movement.rs Mover: what a player's units share in a search */
 typedef struct {
-    uint32_t movements;
-    int32_t can_embark, glide, pad;
+    uint32_t movements, peace_mask;
+    int32_t can_embark, glide;
     uint8_t guarded[EF_MAX_TILES];   /* 0 not asked yet, 1 no, 2 yes */
 } EfMover;
 
@@ -76,20 +76,28 @@ typedef struct {
     /* fly: every terrain, no embarking, no port, a flat step after zone of control; skate: a step
      * costs 10 onto ice and ends movement anywhere else; water_bound: a swimmer that carries or
      * lists its own terrain, whose movement a flooded tile ends */
-    int fly, skate, water_bound, pad;
-    uint32_t allowed;
+    int fly, skate, water_bound;
+    uint32_t allowed, peace_mask;
 } EfProfile;
 
 typedef struct { int32_t len; EfXy tiles[EF_MOVE_PATH_TILES]; } EfPath;
 
-/* the search's arrays: cost and predecessor per tile, and the open list */
+/* the search's arrays: cost and predecessor per tile, and the open binary min-heap */
 typedef struct {
     int32_t cost[EF_MAX_TILES];
     EfXy came_from[EF_MAX_TILES];
-    int32_t open_len, pad;
+    int32_t open_len;
+    uint32_t open_seq_next;
     EfXy open_xy[EF_OPEN_MAX];
     float open_priority[EF_OPEN_MAX];
+    uint32_t open_seq[EF_OPEN_MAX];
 } EfSearch;
+
+EF_FN int ef_profile_is_peace(const EfProfile *s, int32_t other) {
+    if (other == 0) return 0;
+    if (other > 0 && other < 32) return (int)((s->peace_mask >> (uint32_t)other) & 1u);
+    return ef_relation(s->g, s->owner, other) == EF_PEACE;
+}
 
 EF_FN int ef_profile_improvement_has(const EfProfile *s, const EfTile *t, int ability) {
     return t->has_improvement_n && ef_improvement_has(s->t, t->improvement.kind_n, ability);
@@ -104,7 +112,7 @@ EF_FN const EfUnit *ef_profile_visible(const EfProfile *s, const EfTile *t) {
     const EfUnit *u = ef_occupant(s->g, t);
     if (!u) return 0;
     int hidden = ef_unit_effect(s->g, u, EF_INVISIBLE_EFFECT) && u->owner_n != s->owner
-                 && ef_relation(s->g, s->owner, u->owner_n) != EF_PEACE;
+                 && !ef_profile_is_peace(s, u->owner_n);
     return hidden ? 0 : u;
 }
 
@@ -121,7 +129,7 @@ EF_FN int ef_profile_embarks(const EfProfile *s, const EfTile *target) {
     if (s->aquatic || s->fly || s->unit->leader != 0 || s->unit->follower != 0 || !(ef_is_water_tile(target) || ef_wetland(target))
         || !ef_profile_improvement_has(s, target, EF_AB_EMBARK) || !s->can_embark)
         return 0;
-    return target->owner_n == s->owner || (target->owner_n != 0 && ef_relation(s->g, s->owner, target->owner_n) == EF_PEACE);
+    return target->owner_n == s->owner || ef_profile_is_peace(s, target->owner_n);
 }
 
 /* movement.rs Profile::can_finish */
@@ -129,20 +137,20 @@ EF_FN int ef_profile_can_finish(const EfProfile *s, const EfTile *t) {
     if (ef_profile_visible(s, t) && !s->allow_occupied) return 0;
     if (t->has_improvement_n && t->improvement.kind_n == EF_CITY) {
         if (s->infiltrate && t->owner_n != 0 && t->owner_n != s->owner) return 0;
-        int32_t r = ef_relation(s->g, s->owner, t->owner_n);
-        if (t->owner_n != 0 && (r == EF_PEACE || r == EF_COOL_DOWN)) return 0;
+        if (t->owner_n != 0) {
+            int32_t r = ef_relation(s->g, s->owner, t->owner_n);
+            if (r == EF_PEACE || r == EF_COOL_DOWN) return 0;
+        }
     }
     return 1;
 }
 
 /* movement.rs Profile::accessible */
 EF_FN int ef_profile_accessible(const EfProfile *s, const EfTile *origin, const EfTile *target) {
-    int owned_or_peace = target->owner_n == s->owner
-                         || (target->owner_n != 0 && ef_relation(s->g, s->owner, target->owner_n) == EF_PEACE);
     if (!ef_tile_explored(target, s->owner)) return 0;
     const EfUnit *o = ef_profile_visible(s, target);
     if (o && !s->allow_occupied && o->owner_n != s->owner
-        && !(o->owner_n != 0 && ef_relation(s->g, s->owner, o->owner_n) == EF_PEACE) && !s->hide)
+        && !ef_profile_is_peace(s, o->owner_n) && !s->hide)
         return 0;
     if (s->fly) return 1;
     if (ef_profile_improvement_has(s, target, EF_AB_BRIDGE)) {
@@ -162,6 +170,7 @@ EF_FN int ef_profile_accessible(const EfProfile *s, const EfTile *origin, const 
     int wet = ef_wetland(target) && (s->allowed & ef_terrain_bit(EF_WETLAND));
     if (ef_is_water_tile(target)) {
         if (wet) return 1;
+        int owned_or_peace = target->owner_n == s->owner || ef_profile_is_peace(s, target->owner_n);
         if (s->required_port
             && (!ef_profile_improvement_has(s, target, EF_AB_EMBARK) || !owned_or_peace || !s->can_embark
                 || s->unit->leader != 0 || s->unit->follower != 0))
@@ -183,7 +192,7 @@ EF_FN int ef_profile_guarded(const EfProfile *s, const EfTile *target) {
             const EfTile *n = ef_tile_c(s->g, ef_xy(target->coordinates.x + dx, target->coordinates.y + dy));
             if (!n) continue;
             const EfUnit *e = ef_occupant(s->g, n);
-            found = e && e->owner_n != s->owner && ef_relation(s->g, s->owner, e->owner_n) != EF_PEACE
+            found = e && e->owner_n != s->owner && !ef_profile_is_peace(s, e->owner_n)
                     && !ef_unit_effect(s->g, e, EF_INVISIBLE_EFFECT) && e->leader == 0;
         }
     }
@@ -244,6 +253,54 @@ EF_FN int ef_open_neighbours(const EfProfile *s, int32_t from, EfXy c, int32_t o
     return n;
 }
 
+/* Binary min-heap helpers for ef_profile_path: exact FIFO tie-breaking via (priority, seq). */
+EF_FN int ef_sheap_less(const EfSearch *w, int a, int b) {
+    float pa = w->open_priority[a], pb = w->open_priority[b];
+    return pa < pb || (pa == pb && w->open_seq[a] < w->open_seq[b]);
+}
+EF_FN void ef_sheap_push(EfSearch *w, EfXy c, float prio) {
+    int i = w->open_len++;
+    uint32_t seq = w->open_seq_next++;
+    while (i > 0) {
+        int par = (i - 1) >> 1;
+        float pp = w->open_priority[par];
+        if (pp < prio || (pp == prio && w->open_seq[par] < seq)) break;
+        w->open_xy[i] = w->open_xy[par];
+        w->open_priority[i] = pp;
+        w->open_seq[i] = w->open_seq[par];
+        i = par;
+    }
+    w->open_xy[i] = c;
+    w->open_priority[i] = prio;
+    w->open_seq[i] = seq;
+}
+EF_FN EfXy ef_sheap_pop(EfSearch *w) {
+    EfXy top = w->open_xy[0];
+    int n = --w->open_len;
+    if (n > 0) {
+        EfXy lc = w->open_xy[n];
+        float lp = w->open_priority[n];
+        uint32_t ls = w->open_seq[n];
+        int i = 0;
+        for (;;) {
+            int l = (i << 1) + 1;
+            if (l >= n) break;
+            int best = l;
+            if (l + 1 < n && ef_sheap_less(w, l + 1, l)) best = l + 1;
+            float bp = w->open_priority[best];
+            if (lp < bp || (lp == bp && ls < w->open_seq[best])) break;
+            w->open_xy[i] = w->open_xy[best];
+            w->open_priority[i] = bp;
+            w->open_seq[i] = w->open_seq[best];
+            i = best;
+        }
+        w->open_xy[i] = lc;
+        w->open_priority[i] = lp;
+        w->open_seq[i] = ls;
+    }
+    return top;
+}
+
 /* movement.rs Profile::path: destination first and the unit's tile last;
  * *found = 0 when there is none */
 EF_BIG EfResult ef_profile_path(const EfProfile *s, EfSearch *w, EfXy destination, int32_t max_cost, EfPath *path, int *found) {
@@ -263,14 +320,14 @@ EF_BIG EfResult ef_profile_path(const EfProfile *s, EfSearch *w, EfXy destinatio
     int32_t mx = destination.x - start.x, my = destination.y - start.y;
     int32_t manhattan = (mx < 0 ? -mx : mx) + (my < 0 ? -my : my);
     w->open_len = 1;
+    w->open_seq_next = 1;
     w->open_xy[0] = start;
     w->open_priority[0] = (float)manhattan;
+    w->open_seq[0] = 0;
     for (int i = 0; i < g->tile_count; i++) { w->cost[i] = 0; w->came_from[i] = ef_xy(0, 0); }
     for (int iteration = 0; iteration < 1000; iteration++) {
         if (w->open_len == 0) return ef_ok();
-        EfXy cur = w->open_xy[0];
-        for (int k = 1; k < w->open_len; k++) { w->open_xy[k - 1] = w->open_xy[k]; w->open_priority[k - 1] = w->open_priority[k]; }
-        w->open_len -= 1;
+        EfXy cur = ef_sheap_pop(w);
         if (ef_xy_eq(cur, destination)) {
             path->tiles[0] = destination;
             path->len = 1;
@@ -299,14 +356,8 @@ EF_BIG EfResult ef_profile_path(const EfProfile *s, EfSearch *w, EfXy destinatio
                     w->came_from[next] = cur;
                     EfXy c = ef_ctiles(g)[next].coordinates;
                     float priority = ef_move_priority(destination.x - c.x, destination.y - c.y, nc);
-                    int at = w->open_len;
-                    for (int q = 0; q < w->open_len; q++)
-                        if (w->open_priority[q] > priority) { at = q; break; }
                     if (w->open_len >= EF_OPEN_MAX) return ef_err(EF_ERR_OPEN_LIST_FULL, 0);
-                    for (int q = w->open_len; q > at; q--) { w->open_xy[q] = w->open_xy[q - 1]; w->open_priority[q] = w->open_priority[q - 1]; }
-                    w->open_xy[at] = c;
-                    w->open_priority[at] = priority;
-                    w->open_len += 1;
+                    ef_sheap_push(w, c, priority);
                 }
             }
         }
@@ -314,9 +365,8 @@ EF_BIG EfResult ef_profile_path(const EfProfile *s, EfSearch *w, EfXy destinatio
     return ef_ok();
 }
 
-/* movement.rs mover_context. A board with mangrove, which the search does not model, never
- * reaches the device: engine-fast refuses it at import (Game::import). */
-EF_BIG EfResult ef_mover_context(const EfGame *g, const EfTables *t, int32_t owner, EfMover *m) {
+/* movement.rs mover_context without zeroing `guarded` (CUDA warp precomputes `guarded` directly). */
+EF_BIG EfResult ef_mover_context_head(const EfGame *g, const EfTables *t, int32_t owner, EfMover *m) {
     int pi = ef_player_index(g, owner);
     if (pi == EF_NONE) return ef_err(EF_ERR_MISSING_UNIT_OWNER, 0);
     const EfPlayer *p = &g->players[pi];
@@ -341,11 +391,23 @@ EF_BIG EfResult ef_mover_context(const EfGame *g, const EfTables *t, int32_t own
         const EfTechData *d = ef_tech_data(t, p->available_tech[k]);
         if (d && ef_has(d->abilities, EF_AB_GLIDE)) glide = 1;
     }
+    uint32_t peace_mask = 0;
+    for (int k = 0; k < p->relations_len; k++) {
+        int32_t id = p->relation_ids[k];
+        if (id > 0 && id < 32 && p->relations[k].state == EF_PEACE) peace_mask |= 1u << (uint32_t)id;
+    }
     m->movements = movements;
+    m->peace_mask = peace_mask;
     m->can_embark = can_embark;
     m->glide = glide;
-    m->pad = 0;
-    memset(m->guarded, 0, sizeof m->guarded);
+    return ef_ok();
+}
+
+/* movement.rs mover_context. A board with mangrove, which the search does not model, never
+ * reaches the device: engine-fast refuses it at import (Game::import). */
+EF_BIG EfResult ef_mover_context(const EfGame *g, const EfTables *t, int32_t owner, EfMover *m) {
+    EF_TRY(ef_mover_context_head(g, t, owner, m));
+    memset(m->guarded, 0, (size_t)g->tile_count);
     return ef_ok();
 }
 
@@ -395,6 +457,7 @@ EF_BIG EfResult ef_profile_with(const EfGame *g, const EfTables *t, const EfUnit
     s->skate = ef_has(d->abilities, EF_AB_SKATE);
     s->water_bound = aquatic && (s->carry || d->has_movement_terrain);
     s->allowed = allowed;
+    s->peace_mask = mover->peace_mask;
     s->required_port = !aquatic && !fly;
     s->can_embark = mover->can_embark;
     s->glide = mover->glide;

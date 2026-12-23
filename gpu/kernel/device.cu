@@ -42,6 +42,10 @@ __device__ __noinline__ EfResult ef_device_menu(const EfGame *g, EfCaps caps, co
     return r;
 }
 
+__device__ __noinline__ EfResult ef_device_menu_core(const EfGame *g, const EfTables *t, EfMenuWork *w, EfMenu *m) {
+    return ef_menu_core(g, t, w, m);
+}
+
 __global__ void k_menus(const EfGame *games, EfCaps caps, int count, const EfTables *tables, EfMenuWork *work, EfMenu *menus, EfResult *results) {
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= count) return;
@@ -55,14 +59,6 @@ __global__ void k_menu_init(EfMenu *menus, EfCaps caps, int count) {
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= count) return;
     ef_menu_init(EF_MENU_AT(menus, caps, g), caps.rows);
-}
-
-/* the batch's slots: index -2 refreshes a slot after its upload (its check result first), -1
- * leaves it, k >= 0 takes row k of its list; a playing slot's view for its player to move is
- * in views[g] and counts[g] is its number of rows */
-__device__ __noinline__ EfResult ef_device_slot(EfGame *g, const EfTables *t, EfMenuWork *w, EfMenu *m, EfView *v,
-                                                int32_t index, int32_t *status, int32_t *winner) {
-    return index == -2 ? ef_refresh(g, t, w, m, v, status, winner) : ef_slot_step(g, t, w, m, v, index, status, winner);
 }
 
 /* The arrays a batch exports in device memory besides its views' planes and its lists' rows
@@ -113,23 +109,229 @@ typedef struct {
 } EfOut;
 static_assert(sizeof(EfOut) == 88, "EfOut must stay 88 bytes (keep optional pointers in EfOptional)");
 
-__device__ void ef_export_view(int g, EfView *v, int shown, int32_t *scalars, int64_t *players, int16_t *tech, EfOut o);
+typedef uint64_t ef_alias_u64 __attribute__((may_alias));
 
-/* After slot g ran: no list row past its length holds an earlier decision's move (the rows are
- * exported in place: after a turn change they were another player's), a slot not playing has an
- * empty list and planes of -1, and the exported arrays are written from its view. */
-__device__ void ef_slot_epilogue(int g, EfMenu *m, int32_t before, EfView *v, int32_t status, EfOut o) {
+__device__ __forceinline__ EfResult ef_bcast_res(EfResult r) {
+    r.code = __shfl_sync(0xffffffffu, r.code, 0);
+    r.arg = __shfl_sync(0xffffffffu, r.arg, 0);
+    return r;
+}
+
+__device__ __forceinline__ uint64_t ef_bcast_u64(uint64_t v, int src) {
+    uint32_t lo = __shfl_sync(0xffffffffu, (uint32_t)v, src);
+    uint32_t hi = __shfl_sync(0xffffffffu, (uint32_t)(v >> 32), src);
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+/* Lane-0 head of a slot run: advance (when index != -2), check winner/truncation; sets
+ * *need_refresh = 1 when the slot stays active and needs view + menu. */
+__device__ __noinline__ EfResult ef_device_step_head(EfGame *g, const EfTables *t, EfMenu *m, int32_t index,
+                                                     int32_t *status, int32_t *winner, int *need_refresh) {
+    *need_refresh = 0;
+    if (index != -2) {
+        if (index < 0 || index >= m->len) return ef_err(EF_ERR_INVARIANT, __LINE__);
+        EfMove move;
+        ef_move_of_row(g, &EF_ROWS(m)[index], &move);
+        int32_t elapsed;
+        EF_TRY(ef_device_advance(g, t, &move, &elapsed));
+    }
+    m->len = 0;
+    int has;
+    EF_TRY(ef_frame_winner(g, &has, winner));
+    if (has) {
+        *status = EF_ENDED_STATUS;
+        return ef_ok();
+    }
+    *winner = 0;
+    if (g->decisions == (uint64_t)g->action_limit) {
+        *status = EF_TRUNCATED;
+        return ef_ok();
+    }
+    *need_refresh = 1;
+    return ef_ok();
+}
+
+/* Warp-cooperative view writer (32 lanes cooperate over tiles[0..n); exact sequential fallback on error). */
+__device__ __noinline__ EfResult ef_view_write_warp(const EfGame *g, const EfTables *t, int32_t viewer, EfView *out, int lane) {
+    int mi = 0, rainbow = 0;
+    uint32_t revealed = 0u;
+    EfResult r = ef_ok();
+    if (lane == 0) r = ef_view_write_head(g, t, viewer, out, &mi, &revealed, &rainbow);
+    __syncwarp();
+    r = ef_bcast_res(r);
+    if (r.code != EF_OK) return r;
+    revealed = __shfl_sync(0xffffffffu, revealed, 0);
+    rainbow = __shfl_sync(0xffffffffu, rainbow, 0);
+    int16_t *tiles = ef_view_tiles(out);
+    const int n = g->tile_count;
+    EfResult tr = ef_ok();
+    for (int base = 0; base < n; base += 32) {
+        int i = base + lane;
+        if (i < n && tr.code == EF_OK)
+            tr = ef_view_write_tile(g, t, viewer, revealed, rainbow, tiles, n, i);
+    }
+    if (__any_sync(0xffffffffu, tr.code != EF_OK)) {
+        __syncwarp();
+        if (lane == 0) r = ef_view_write(g, t, viewer, out);
+        __syncwarp();
+        return ef_bcast_res(r);
+    }
+    if (lane == 0) r = ef_view_write_tail(g, t, viewer, mi, revealed, out);
+    __syncwarp();
+    return ef_bcast_res(r);
+}
+
+__device__ __noinline__ EfResult ef_other_view_warp(const EfGame *g, const EfTables *t, EfView *out, int lane) {
+    int32_t seat = EF_NONE;
+    if (lane == 0) {
+        seat = ef_other_seat(g);
+        if (seat == EF_NONE) out->viewer = EF_NONE;
+    }
+    __syncwarp();
+    seat = __shfl_sync(0xffffffffu, seat, 0);
+    if (seat == EF_NONE) return ef_ok();
+    return ef_view_write_warp(g, t, seat, out, lane);
+}
+
+__device__ __noinline__ EfResult ef_menu_previews_warp(const EfGame *g, const EfTables *t, const EfMenu *m,
+                                                       int16_t (*out)[4], int lane) {
+    int32_t mover = g->players[g->current_player_index].id;
+    int32_t len = m->len;
+    EfResult tr = ef_ok();
+    for (int32_t base = 0; base < len; base += 32) {
+        int32_t k = base + lane;
+        if (k < len && tr.code == EF_OK)
+            tr = ef_menu_preview_row(g, t, mover, m, k, out[k]);
+    }
+    if (__any_sync(0xffffffffu, tr.code != EF_OK)) {
+        __syncwarp();
+        EfResult r = ef_ok();
+        if (lane == 0) r = ef_menu_previews(g, t, m, out);
+        __syncwarp();
+        return ef_bcast_res(r);
+    }
+    __syncwarp();
+    return ef_ok();
+}
+
+__device__ __noinline__ EfResult ef_slot_outputs_warp(int g, const EfGame *game, const EfTables *tables, const EfView *v,
+                                                      const EfOptional *x, int32_t cells, int lane) {
+    size_t at = (size_t)g * (size_t)cells;
+    EfQueryOut q;
+    for (int p = 0; p < EF_PLANES; p++) q.planes[p] = x->planes[p] ? x->planes[p] + at : 0;
+    q.income = x->income ? x->income + g : 0;
+    q.city_score = x->city_score ? x->city_score + at : 0;
+    EfResult r = ef_ok();
+    if (ef_query_asked(&q)) {
+        int32_t viewer = game->players[game->current_player_index].id;
+        int n = game->tile_count;
+        int32_t width = game->width, height = n / width;
+        int np = game->player_count;
+        uint32_t def15_mask[EF_MAX_PLAYERS];
+        int32_t p_ids[EF_MAX_PLAYERS];
+        if (q.planes[EF_PLANE_DEFENCE]) ef_query_outputs_prep_def(game, tables, def15_mask, p_ids);
+        int16_t *city_units = q.planes[EF_PLANE_CITY_UNITS];
+        if (city_units) {
+            for (int i = lane; i < n; i += 32) city_units[i] = 0;
+            __syncwarp();
+        }
+        int32_t my_inc = 0;
+        EfResult err = ef_ok();
+        for (int base = 0; base < n; base += 32) {
+            int i = base + lane;
+            int32_t cu_home = EF_NONE;
+            if (i < n && err.code == EF_OK)
+                err = ef_query_outputs_tile(game, tables, viewer, &q, width, height, np, def15_mask, p_ids, i, &my_inc, &cu_home);
+            if (city_units) {
+                unsigned mask = __ballot_sync(0xffffffffu, cu_home != EF_NONE);
+                while (mask) {
+                    int src = __ffs((int)mask) - 1;
+                    int32_t hs = __shfl_sync(0xffffffffu, cu_home, src);
+                    if (lane == 0) city_units[hs]++;
+                    mask &= mask - 1u;
+                }
+            }
+        }
+        if (__any_sync(0xffffffffu, err.code != EF_OK)) {
+            __syncwarp();
+            if (lane == 0) r = ef_query_outputs_fallback(game, tables, viewer, &q);
+            __syncwarp();
+            r = ef_bcast_res(r);
+            if (r.code != EF_OK) return r;
+        } else {
+            if (q.income) {
+                uint32_t acc = (uint32_t)my_inc;
+                for (int off = 16; off > 0; off >>= 1)
+                    acc += __shfl_down_sync(0xffffffffu, acc, off);
+                if (lane == 0) *q.income = (int32_t)acc;
+            }
+            if (city_units) {
+                __syncwarp();
+                for (int i = lane; i < n; i += 32) ef_query_outputs_finish_cu_tile(game, viewer, city_units, i);
+            }
+            __syncwarp();
+        }
+    }
+    if (x->progression) {
+        if (lane == 0) ef_progression_row(game, v, x->progression + (size_t)g * EF_PROGRESSION_LEN);
+        __syncwarp();
+    }
+    if (x->scoreboard) {
+        if (lane == 0)
+            r = ef_scoreboard_row(game, game->players[game->current_player_index].id, x->scoreboard + (size_t)g * EF_SCOREBOARD_LEN);
+        __syncwarp();
+        r = ef_bcast_res(r);
+    }
+    return r;
+}
+
+__device__ __forceinline__ void ef_export_view_warp(int g, EfView *v, int shown, int32_t *scalars, int64_t *players,
+                                                    int16_t *tech, EfOut o, int lane) {
+    int32_t *sc = scalars + (size_t)g * EF_OUT_SCALARS;
+    int64_t *pl = players + (size_t)g * EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS;
+    int16_t *te = tech + (size_t)g * (size_t)o.techs;
+    for (int k = lane; k < EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS; k += 32) pl[k] = -1;
+    for (int k = lane; k < o.techs; k += 32) te[k] = -1;
+    __syncwarp();
+    if (!shown) {
+        int16_t *tiles = ef_view_tiles(v);
+        int total = EF_VIEW_PLANES * o.cells;
+        for (int k = lane; k < total; k += 32) tiles[k] = -1;
+        if (lane < EF_OUT_SCALARS) sc[lane] = -1;
+        __syncwarp();
+        return;
+    }
+    if (lane == 0) {
+        sc[0] = v->viewer;
+        sc[1] = v->turn;
+        sc[2] = v->stars;
+    }
+    int np = v->players_len < EF_OUT_PLAYERS ? v->players_len : EF_OUT_PLAYERS;
+    if (lane < np) {
+        pl[lane * EF_OUT_PLAYER_FIELDS + 0] = v->players[lane].seat;
+        pl[lane * EF_OUT_PLAYER_FIELDS + 1] = v->players[lane].tribe;
+        pl[lane * EF_OUT_PLAYER_FIELDS + 2] = v->players[lane].relation;
+        pl[lane * EF_OUT_PLAYER_FIELDS + 3] = v->players[lane].score;
+    }
+    int nt = v->tech_len < o.techs ? v->tech_len : o.techs;
+    for (int k = lane; k < nt; k += 32) te[k] = v->tech[k];
+    __syncwarp();
+}
+
+__device__ __noinline__ void ef_slot_epilogue_warp(int g, EfMenu *m, int32_t before, EfView *v, int32_t status, EfOut o, int lane) {
     int playing = status == EF_PLAYING;
-    int32_t len = playing ? m->len : 0;
-    int32_t top = before > m->len ? before : m->len;
+    int32_t cur_len = m->len;
+    int32_t len = playing ? cur_len : 0;
+    int32_t top = before > cur_len ? before : cur_len;
     if (top > m->cap) top = m->cap;
     EfRow *rows = EF_ROWS(m);
-    for (int32_t k = len; k < top; k++)
+    for (int32_t k = len + lane; k < top; k += 32)
         for (int f = 0; f < 6; f++) rows[k].f[f] = 0;
-    m->len = len;
+    __syncwarp();
+    if (lane == 0) m->len = len;
     if (o.previews) {
         int16_t (*pv)[4] = o.previews + (size_t)g * (size_t)m->cap;
-        for (int32_t k = len; k < top; k++)
+        for (int32_t k = len + lane; k < top; k += 32)
             for (int f = 0; f < 4; f++) pv[k][f] = 0;
     }
     const EfOptional *x = o.optional;
@@ -137,139 +339,547 @@ __device__ void ef_slot_epilogue(int g, EfMenu *m, int32_t before, EfView *v, in
         size_t at = (size_t)g * (size_t)o.cells;
         for (int p = 0; p < EF_PLANES; p++)
             if (x->planes[p])
-                for (int k = 0; k < o.cells; k++) x->planes[p][at + (size_t)k] = -1;
+                for (int k = lane; k < o.cells; k += 32) x->planes[p][at + (size_t)k] = -1;
         if (x->city_score)
-            for (int k = 0; k < o.cells; k++) x->city_score[at + (size_t)k] = -1;
-        if (x->income) x->income[g] = -1;
+            for (int k = lane; k < o.cells; k += 32) x->city_score[at + (size_t)k] = -1;
+        if (x->income && lane == 0) x->income[g] = -1;
         if (x->progression)
-            for (int k = 0; k < EF_PROGRESSION_LEN; k++) x->progression[(size_t)g * EF_PROGRESSION_LEN + (size_t)k] = -1;
+            for (int k = lane; k < EF_PROGRESSION_LEN; k += 32) x->progression[(size_t)g * EF_PROGRESSION_LEN + (size_t)k] = -1;
         if (x->scoreboard)
-            for (int k = 0; k < EF_SCOREBOARD_LEN; k++) x->scoreboard[(size_t)g * EF_SCOREBOARD_LEN + (size_t)k] = -1;
+            for (int k = lane; k < EF_SCOREBOARD_LEN; k += 32) x->scoreboard[(size_t)g * EF_SCOREBOARD_LEN + (size_t)k] = -1;
     }
-    ef_export_view(g, v, playing, o.scalars, o.players, o.tech, o);
+    ef_export_view_warp(g, v, playing, o.scalars, o.players, o.tech, o, lane);
     if (o.other_views) {
         EfView *ov = (EfView *)((char *)o.other_views + o.view_size * (size_t)g);
         int shown = playing && ov->viewer >= 0;
-        if (!shown) ov->viewer = EF_NONE;   /* the header says so too, not only the exports */
-        ef_export_view(g, ov, shown, o.other_scalars, o.other_players, o.other_tech, o);
+        __syncwarp();
+        if (!shown && lane == 0) ov->viewer = EF_NONE;   /* the header says so too, not only the exports */
+        __syncwarp();
+        ef_export_view_warp(g, ov, shown, o.other_scalars, o.other_players, o.other_tech, o, lane);
     }
 }
 
-/* Slot g's exported arrays from view v (planes in place), or -1 everywhere when it has none. */
-__device__ void ef_export_view(int g, EfView *v, int shown, int32_t *scalars, int64_t *players, int16_t *tech, EfOut o) {
-    int32_t *sc = scalars + (size_t)g * EF_OUT_SCALARS;
-    int64_t *pl = players + (size_t)g * EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS;
-    int16_t *te = tech + (size_t)g * (size_t)o.techs;
-    for (int k = 0; k < EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS; k++) pl[k] = -1;
-    for (int k = 0; k < o.techs; k++) te[k] = -1;
-    if (!shown) {
-        int16_t *tiles = ef_view_tiles(v);
-        for (int k = 0; k < EF_VIEW_PLANES * o.cells; k++) tiles[k] = -1;
-        for (int k = 0; k < EF_OUT_SCALARS; k++) sc[k] = -1;
-        return;
+/* Warp-cooperative build rows (32 lanes compute 64-bit option masks in parallel; lane 0 commits in tile order). */
+__device__ __noinline__ EfResult ef_menu_build_warp(const EfGame *g, const EfTables *t, int32_t mover,
+                                                    const EfMenuWork *w, EfMask abilities, EfMenu *m, int lane) {
+    const int n = g->tile_count;
+    for (int base = 0; base < n; base += 32) {
+        int i = base + lane;
+        uint64_t ok_mask = 0ull;
+        EfResult tr = ef_ok();
+        if (i < n) tr = ef_build_tile_mask(g, t, mover, i, w, abilities, &ok_mask);
+        if (__any_sync(0xffffffffu, tr.code != EF_OK)) return ef_err(EF_ERR_INVARIANT, __LINE__);
+        unsigned active = __ballot_sync(0xffffffffu, ok_mask != 0ull);
+        EfResult cr = ef_ok();
+        while (active) {
+            int src = __ffs((int)active) - 1;
+            uint64_t mask = ef_bcast_u64(ok_mask, src);
+            if (lane == 0 && cr.code == EF_OK) {
+                EfXy coord = ef_ctiles(g)[base + src].coordinates;
+                while (mask) {
+                    int k = __ffsll((long long)mask) - 1;
+                    cr = ef_row(g, m, EF_K_BUILD, EF_NO, coord, w->option_kind[k], -1, w->option_cost[k]);
+                    if (cr.code != EF_OK) break;
+                    mask &= mask - 1ull;
+                }
+            }
+            active &= active - 1u;
+        }
+        cr = ef_bcast_res(cr);
+        if (cr.code != EF_OK) return cr;
     }
-    sc[0] = v->viewer;
-    sc[1] = v->turn;
-    sc[2] = v->stars;
-    int np = v->players_len < EF_OUT_PLAYERS ? v->players_len : EF_OUT_PLAYERS;
-    for (int k = 0; k < np; k++) {
-        pl[k * EF_OUT_PLAYER_FIELDS + 0] = v->players[k].seat;
-        pl[k * EF_OUT_PLAYER_FIELDS + 1] = v->players[k].tribe;
-        pl[k * EF_OUT_PLAYER_FIELDS + 2] = v->players[k].relation;
-        pl[k * EF_OUT_PLAYER_FIELDS + 3] = v->players[k].score;
-    }
-    int nt = v->tech_len < o.techs ? v->tech_len : o.techs;
-    for (int k = 0; k < nt; k++) te[k] = v->tech[k];
-}
-
-/* Slot g's optional outputs from its game and the mover's view v, for the player to move. */
-__device__ __noinline__ EfResult ef_slot_outputs(int g, const EfGame *game, const EfTables *tables, const EfView *v,
-                                                 const EfOptional *x, int32_t cells) {
-    size_t at = (size_t)g * (size_t)cells;
-    EfQueryOut q;
-    for (int p = 0; p < EF_PLANES; p++) q.planes[p] = x->planes[p] ? x->planes[p] + at : 0;
-    q.income = x->income ? x->income + g : 0;
-    q.city_score = x->city_score ? x->city_score + at : 0;
-    int32_t mover = game->players[game->current_player_index].id;
-    if (ef_query_asked(&q)) EF_TRY(ef_query_outputs(game, tables, mover, &q));
-    if (x->progression) ef_progression_row(game, v, x->progression + (size_t)g * EF_PROGRESSION_LEN);
-    if (x->scoreboard) EF_TRY(ef_scoreboard_row(game, mover, x->scoreboard + (size_t)g * EF_SCOREBOARD_LEN));
     return ef_ok();
 }
 
-/* Run slot g by `index` (-2 refresh after an upload, k take row k), only while its block has
- * passed its check (on upload) and every run since; a slot that stops keeps its reason until a
- * new upload, and its status says Refused or Failed. */
-__device__ EfResult ef_run_slot(int g, EfGame *games, EfCaps caps, const EfTables *tables, EfResult *checks,
-                                EfMenuWork *work, EfMenu *menus, EfView *views, int32_t index, int32_t *status,
-                                int32_t *winners, int32_t *counts, EfOut o) {
-    EfMenu *m = EF_MENU_AT(menus, caps, g);
-    int32_t before = m->len;
-    EfResult r = checks[g];
-    EfGame *game = EF_AT(games, caps, g);
-    if (r.code == EF_OK)
-        r = ef_device_slot(game, tables, &work[g], m, EF_VIEW_AT(views, caps, g), index, &status[g], &winners[g]);
-    /* the optional outputs of a slot left playing, for its player to move */
-    if (r.code == EF_OK && status[g] == EF_PLAYING && o.previews)
-        r = ef_menu_previews(game, tables, m, o.previews + (size_t)g * (size_t)m->cap);
-    if (r.code == EF_OK && status[g] == EF_PLAYING && o.optional)
-        r = ef_slot_outputs(g, game, tables, EF_VIEW_AT(views, caps, g), o.optional, o.cells);
-    if (r.code == EF_OK && status[g] == EF_PLAYING && o.other_views)
-        r = ef_other_view(game, tables, (EfView *)((char *)o.other_views + o.view_size * (size_t)g));
-    if (r.code != EF_OK) {
-        checks[g] = r;
-        status[g] = ef_error_is_failure(r.code) ? EF_FAILED : EF_REFUSED;
-        winners[g] = 0;
+/* Warp-cooperative attack rows (32 units in parallel; lane 0 commits in unit order). */
+__device__ __noinline__ EfResult ef_menu_attack_warp(const EfGame *g, const EfTables *t, int32_t mover,
+                                                     const uint32_t *atk_tiles, int n_atk, EfMenu *m, int lane) {
+    for (int base = 0; base < n_atk; base += 32) {
+        int pos = base + lane;
+        int tile_i = 0;
+        EfTargets targets;
+        targets.len = 0;
+        EfResult tr = ef_ok();
+        if (pos < n_atk) {
+            tile_i = (int)atk_tiles[pos];
+            tr = ef_attack_unit_targets(g, t, mover, tile_i, &targets);
+        }
+        if (__any_sync(0xffffffffu, tr.code != EF_OK)) return ef_err(EF_ERR_INVARIANT, __LINE__);
+        unsigned active = __ballot_sync(0xffffffffu, targets.len > 0);
+        EfResult cr = ef_ok();
+        while (active) {
+            int src = __ffs((int)active) - 1;
+            int st = __shfl_sync(0xffffffffu, tile_i, src);
+            int tlen = __shfl_sync(0xffffffffu, targets.len, src);
+            EfXy sc = ef_ctiles(g)[st].coordinates;
+            for (int k = 0; k < tlen; k++) {
+                int32_t tx = __shfl_sync(0xffffffffu, k < targets.len ? targets.at[k].x : 0, src);
+                int32_t ty = __shfl_sync(0xffffffffu, k < targets.len ? targets.at[k].y : 0, src);
+                if (lane == 0 && cr.code == EF_OK)
+                    cr = ef_row(g, m, EF_K_ATTACK, sc, ef_xy(tx, ty), -1, -1, -1);
+            }
+            active &= active - 1u;
+        }
+        cr = ef_bcast_res(cr);
+        if (cr.code != EF_OK) return cr;
     }
-    ef_slot_epilogue(g, m, before, EF_VIEW_AT(views, caps, g), status[g], o);
-    counts[g] = m->len;
-    return r;
+    return ef_ok();
 }
 
-__global__ void k_slots(EfGame *games, EfCaps caps, int count, const EfTables *tables, EfResult *checks, EfMenuWork *work,
-                        EfMenu *menus, EfView *views, const int32_t *index, int32_t *status, int32_t *winners,
-                        EfResult *results, int32_t *counts, EfOut o) {
-    int g = blockIdx.x * blockDim.x + threadIdx.x;
-    if (g >= count || index[g] == -1) return;
-    if (index[g] <= -3) {
-        /* a reset that failed on the host (GpuBatch::reset): the slot stops, refused (-3) or
-         * failed (-4), and exports nothing of the game it held */
-        EfMenu *m = EF_MENU_AT(menus, caps, g);
-        int32_t before = m->len;
-        status[g] = index[g] == -4 ? EF_FAILED : EF_REFUSED;
-        winners[g] = 0;
-        checks[g] = ef_err(EF_ERR_INVARIANT, __LINE__);
-        results[g] = checks[g];
-        ef_slot_epilogue(g, m, before, EF_VIEW_AT(views, caps, g), status[g], o);
-        counts[g] = 0;
-        return;
+/* Warp-cooperative move rows on <= 256 tile boards (32 units in parallel; lane 0 commits reach bitsets). */
+__device__ __noinline__ EfResult ef_menu_move_warp(const EfGame *g, const EfTables *t, int32_t mover,
+                                                   EfMenuWork *w, int n_move, EfMenu *m, int lane, int *need_fallback) {
+    *need_fallback = 0;
+    const int n = g->tile_count;
+    const int nwords = (n + 63) >> 6;
+    for (int base = 0; base < n_move; base += 32) {
+        int pos = base + lane;
+        int tile_i = 0;
+        uint64_t reach[4] = { 0ull, 0ull, 0ull, 0ull };
+        int fb = 0;
+        EfResult tr = ef_ok();
+        if (pos < n_move) {
+            tile_i = w->costs[EF_MAX_TILES - 1 - pos];
+            tr = ef_move_unit_256(g, t, mover, &w->mover, tile_i, reach, &fb);
+        }
+        if (__any_sync(0xffffffffu, tr.code != EF_OK || fb != 0)) {
+            *need_fallback = 1;
+            return ef_ok();
+        }
+        unsigned active = __ballot_sync(0xffffffffu, (reach[0] | reach[1] | reach[2] | reach[3]) != 0ull);
+        EfResult cr = ef_ok();
+        while (active) {
+            int src = __ffs((int)active) - 1;
+            int st = __shfl_sync(0xffffffffu, tile_i, src);
+            EfXy sc = ef_ctiles(g)[st].coordinates;
+            for (int wi = 0; wi < nwords; wi++) {
+                uint64_t word = ef_bcast_u64(reach[wi], src);
+                if (lane == 0 && cr.code == EF_OK) {
+                    while (word) {
+                        int bit = __ffsll((long long)word) - 1;
+                        int tgt = (wi << 6) + bit;
+                        cr = ef_row(g, m, EF_K_MOVE, sc, ef_ctiles(g)[tgt].coordinates, -1, -1, -1);
+                        if (cr.code != EF_OK) break;
+                        word &= word - 1ull;
+                    }
+                }
+            }
+            active &= active - 1u;
+        }
+        cr = ef_bcast_res(cr);
+        if (cr.code != EF_OK) return cr;
     }
-    results[g] = ef_run_slot(g, games, caps, tables, checks, work, menus, views, index[g], status, winners, counts, o);
+    return ef_ok();
 }
 
-/* One decision per slot from actions in device memory (a policy's output): -1 skips (applied
- * 0); a slot not playing, or an index not in its list, is rejected with nothing changed
- * (applied 2), as the CPU batch rejects it; otherwise the slot takes that row (applied 1).
- * word[0] counts the slots not playing afterwards and word[1] those that stopped in this call:
- * the only bytes a step returns to the host. */
-__global__ void k_device_step(EfGame *games, EfCaps caps, int count, const EfTables *tables, EfResult *checks,
-                              EfMenuWork *work, EfMenu *menus, EfView *views, const int32_t *actions, int32_t *applied,
-                              int32_t *status, int32_t *winners, EfResult *results, int32_t *counts, EfOut o,
-                              uint32_t *word) {
-    int g = blockIdx.x * blockDim.x + threadIdx.x;
+/* Warp-cooperative legal menu generation (caller must have cleared EF_SEEN(m) and set m->len = 0).
+ * Falls back to exact sequential ef_menu on lane 0 on any error, capacity overflow, or rare flood overflow. */
+__device__ __noinline__ EfResult ef_menu_warp(const EfGame *g, const EfTables *t, EfMenuWork *w, EfMenu *m, int lane) {
+    int32_t mover = g->players[g->current_player_index].id;
+    int fast_path = 0;
+    EfMask abilities = { 0ull, 0ull };
+    int can_imp_act = 0;
+    uint32_t peace_mask = 0u;
+    int bad_mover = 0;
+    if (lane == 0) {
+        m->len = 0;
+        for (int k = g->triggers_len - 1; k >= 0; k--) {
+            if (g->triggers[k].player == mover) { fast_path = 1; break; }
+        }
+        if (!fast_path && (g->current_state != EF_STARTED || g->actions_len != 0 || g->current_command != g->commands))
+            fast_path = 1;
+        if (!fast_path) {
+            const EfPlayer *mp = 0;
+            if (ef_mover_player(g, mover, &mp).code != EF_OK) {
+                bad_mover = 1;
+            } else {
+                abilities = ef_player_abilities(g, t, mover);
+                can_imp_act = ef_has(abilities, EF_AB_DESTROY) || ef_has(abilities, EF_AB_DECOMPOSE);
+                for (int k = 0; k < mp->relations_len; k++) {
+                    int32_t id = mp->relation_ids[k];
+                    if (id > 0 && id < 32 && mp->relations[k].state == EF_PEACE) peace_mask |= 1u << (uint32_t)id;
+                }
+            }
+        }
+    }
+    __syncwarp();
+    fast_path = __shfl_sync(0xffffffffu, fast_path, 0);
+    if (fast_path) {
+        EfResult r = ef_ok();
+        if (lane == 0) r = ef_device_menu_core(g, t, w, m);
+        __syncwarp();
+        return ef_bcast_res(r);
+    }
+    bad_mover = __shfl_sync(0xffffffffu, bad_mover, 0);
+    if (bad_mover) goto fallback;
+    abilities.lo = ef_bcast_u64(abilities.lo, 0);
+    abilities.hi = ef_bcast_u64(abilities.hi, 0);
+    can_imp_act = __shfl_sync(0xffffffffu, can_imp_act, 0);
+    peace_mask = __shfl_sync(0xffffffffu, peace_mask, 0);
+
+    {
+        const int n = g->tile_count;
+        for (int i = lane; i < n; i += 32) {
+            w->limited[i] = 0ull;
+            w->home_count[i] = 0;
+        }
+        __syncwarp();
+
+        int any_ice = 0, any_explored = 0;
+        int n_train = 0, n_imp = 0, n_units = 0, n_move = 0, n_atk = 0;
+        for (int base = 0; base < n; base += 32) {
+            int i = base + lane;
+            int32_t lim_c = EF_NONE, home_c = EF_NONE;
+            uint64_t lim_bit = 0ull;
+            int is_train = 0, is_imp = 0, is_unit = 0, is_move = 0, is_atk = 0;
+            if (i < n) {
+                const EfTile *tile = &ef_ctiles(g)[i];
+                if (tile->terrain_n == EF_ICE) any_ice = 1;
+                if (tile->has_improvement_n && tile->improvement.kind_n >= 0 && tile->improvement.kind_n < 64) {
+                    EfXy city = tile->ruling_city;
+                    int32_t c = ef_tile_index(g, city);
+                    if (c != EF_NONE && !ef_xy_eq(tile->coordinates, city)) {
+                        int32_t dx = tile->coordinates.x - city.x, dy = tile->coordinates.y - city.y;
+                        if (dx >= -2 && dx <= 2 && dy >= -2 && dy <= 2) {
+                            lim_c = c;
+                            lim_bit = 1ull << (uint32_t)tile->improvement.kind_n;
+                        }
+                    }
+                }
+                if (tile->unit_n != EF_NONE)
+                    home_c = ef_tile_index(g, ef_cunits(g)[tile->unit_n].home);
+                if (ef_tile_explored(tile, mover)) {
+                    any_explored = 1;
+                    is_train = tile->owner_n == mover && tile->unit_n == EF_NONE
+                               && tile->has_improvement_n && tile->improvement.kind_n == EF_CITY;
+                    is_imp = can_imp_act && tile->has_improvement_n && tile->owner_n == mover;
+                    if (tile->unit_n != EF_NONE) {
+                        const EfUnit *u = &ef_cunits(g)[tile->unit_n];
+                        if (u->owner_n == mover) {
+                            is_unit = 1;
+                            int frozen = ef_unit_effect(g, u, EF_FROZEN);
+                            is_move = !u->moved_n && !frozen;
+                            is_atk = !u->attacked_n && !frozen;
+                        }
+                    }
+                }
+            }
+            unsigned lm = __ballot_sync(0xffffffffu, lim_c != EF_NONE);
+            while (lm) {
+                int src = __ffs((int)lm) - 1;
+                int32_t c = __shfl_sync(0xffffffffu, lim_c, src);
+                uint64_t b = ef_bcast_u64(lim_bit, src);
+                if (lane == 0) w->limited[c] |= b;
+                lm &= lm - 1u;
+            }
+            unsigned hm = __ballot_sync(0xffffffffu, home_c != EF_NONE);
+            while (hm) {
+                int src = __ffs((int)hm) - 1;
+                int32_t hc = __shfl_sync(0xffffffffu, home_c, src);
+                if (lane == 0) w->home_count[hc]++;
+                hm &= hm - 1u;
+            }
+            unsigned tm = __ballot_sync(0xffffffffu, is_train);
+            unsigned im = __ballot_sync(0xffffffffu, is_imp);
+            unsigned um = __ballot_sync(0xffffffffu, is_unit);
+            unsigned mm = __ballot_sync(0xffffffffu, is_move);
+            unsigned am = __ballot_sync(0xffffffffu, is_atk);
+            if (lane == 0) {
+                while (tm) {
+                    int s = __ffs((int)tm) - 1;
+                    w->costs[n_train++] = base + s;
+                    tm &= tm - 1u;
+                }
+                while (im) {
+                    int s = __ffs((int)im) - 1;
+                    w->cost_stamp[n_imp++] = (uint32_t)(base + s);
+                    im &= im - 1u;
+                }
+                while (um) {
+                    int s = __ffs((int)um) - 1;
+                    int32_t flags = ((am >> s) & 1u) ? 0x20000 : 0;
+                    w->queue[n_units++] = (base + s) | flags;
+                    um &= um - 1u;
+                }
+                while (mm) {
+                    int s = __ffs((int)mm) - 1;
+                    w->costs[EF_MAX_TILES - 1 - n_move++] = base + s;
+                    mm &= mm - 1u;
+                }
+                n_atk += __popc(am);
+            }
+        }
+        any_ice = __any_sync(0xffffffffu, any_ice != 0);
+        any_explored = __any_sync(0xffffffffu, any_explored != 0);
+        n_train = __shfl_sync(0xffffffffu, n_train, 0);
+        n_imp = __shfl_sync(0xffffffffu, n_imp, 0);
+        n_units = __shfl_sync(0xffffffffu, n_units, 0);
+        n_move = __shfl_sync(0xffffffffu, n_move, 0);
+        n_atk = __shfl_sync(0xffffffffu, n_atk, 0);
+        if (lane == 0) {
+            w->has_ice = any_ice;
+            w->have_limited = 1;
+            w->have_home_count = 1;
+            w->have_unlocked = 0;
+            w->have_mover = 0;
+        }
+        __syncwarp();
+
+        if (any_explored) {
+            EfResult r = ef_ok();
+            int options_len = 0;
+            if (lane == 0) {
+                r = ef_unlocked_improvements(g, t, mover, w);
+                if (r.code == EF_OK) r = ef_build_options(g, t, mover, abilities, w);
+                if (r.code == EF_OK) {
+                    w->have_unlocked = 1;
+                    options_len = w->options_len;
+                    if (n_move > 0) r = ef_mover_context_head(g, t, mover, &w->mover);
+                }
+            }
+            __syncwarp();
+            r = ef_bcast_res(r);
+            if (r.code != EF_OK) goto fallback;
+            options_len = __shfl_sync(0xffffffffu, options_len, 0);
+
+            if (n_move > 0) {
+                for (int i = lane; i < n; i += 32) w->mover.guarded[i] = 1u;
+                __syncwarp();
+                int32_t width = g->width, height = n / width;
+                for (int base = 0; base < n; base += 32) {
+                    int i = base + lane;
+                    int is_guard = 0;
+                    if (i < n) {
+                        const EfUnit *e = ef_occupant(g, &ef_ctiles(g)[i]);
+                        if (e && e->owner_n != mover && e->leader == 0) {
+                            int peace = (e->owner_n == 0) ? 0
+                                        : ((e->owner_n > 0 && e->owner_n < 32)
+                                           ? (int)((peace_mask >> (uint32_t)e->owner_n) & 1u)
+                                           : (ef_relation(g, mover, e->owner_n) == EF_PEACE));
+                            is_guard = !peace && !ef_unit_effect(g, e, EF_INVISIBLE_EFFECT);
+                        }
+                    }
+                    unsigned gm = __ballot_sync(0xffffffffu, is_guard);
+                    if (lane == 0) {
+                        while (gm) {
+                            int src = __ffs((int)gm) - 1;
+                            EfXy c = ef_ctiles(g)[base + src].coordinates;
+                            for (int32_t dx = -1; dx <= 1; dx++) {
+                                int32_t nx = c.x + dx;
+                                if (nx < 0 || nx >= width) continue;
+                                for (int32_t dy = -1; dy <= 1; dy++) {
+                                    if (dx == 0 && dy == 0) continue;
+                                    int32_t ny = c.y + dy;
+                                    if (ny < 0 || ny >= height) continue;
+                                    w->mover.guarded[ny * width + nx] = 2u;
+                                }
+                            }
+                            gm &= gm - 1u;
+                        }
+                    }
+                }
+                __syncwarp();
+            }
+
+            if (options_len > 0) {
+                r = ef_menu_build_warp(g, t, mover, w, abilities, m, lane);
+                if (r.code != EF_OK) goto fallback;
+            }
+
+            if (lane == 0) {
+                for (int k = 0; k < n_train && r.code == EF_OK; k++)
+                    r = ef_train_rows(g, t, mover, w->costs[k], w, m);
+                for (int k = 0; k < n_imp && r.code == EF_OK; k++)
+                    r = ef_improvement_rows(g, t, mover, (int)w->cost_stamp[k], abilities, m);
+                int ak = 0;
+                for (int k = 0; k < n_units && r.code == EF_OK; k++) {
+                    int32_t entry = w->queue[k];
+                    int ti = entry & 0xffff;
+                    if (entry & 0x20000) w->cost_stamp[ak++] = (uint32_t)ti;
+                    r = ef_unit_rows(g, t, mover, ti, w, abilities, m);
+                }
+            }
+            __syncwarp();
+            r = ef_bcast_res(r);
+            if (r.code != EF_OK) goto fallback;
+
+            if (n_atk > 0) {
+                r = ef_menu_attack_warp(g, t, mover, w->cost_stamp, n_atk, m, lane);
+                if (r.code != EF_OK) goto fallback;
+            }
+
+            if (n_move > 0) {
+                if (n <= 256) {
+                    int fb = 0;
+                    r = ef_menu_move_warp(g, t, mover, w, n_move, m, lane, &fb);
+                    if (r.code != EF_OK || fb) goto fallback;
+                } else {
+                    for (int i = lane; i < n; i += 32) w->cost_stamp[i] = 0u;
+                    __syncwarp();
+                    if (lane == 0) {
+                        w->cost_gen = 0u;
+                        w->have_mover = 1;
+                        for (int i = 0; i < n && r.code == EF_OK; i++) {
+                            const EfTile *tile = &ef_ctiles(g)[i];
+                            if (ef_tile_explored(tile, mover) && tile->unit_n != EF_NONE
+                                && ef_cunits(g)[tile->unit_n].owner_n == mover && !ef_cunits(g)[tile->unit_n].moved_n)
+                                r = ef_move_rows(g, t, mover, i, w, m);
+                        }
+                    }
+                    __syncwarp();
+                    r = ef_bcast_res(r);
+                    if (r.code != EF_OK) goto fallback;
+                }
+            }
+        }
+
+        {
+            EfResult r = ef_ok();
+            if (lane == 0) {
+                r = ef_research_rows(g, t, mover, m);
+                if (r.code == EF_OK) r = ef_diplomacy_rows(g, t, mover, m);
+                if (r.code == EF_OK) r = ef_row(g, m, EF_K_END_TURN, EF_NO, EF_NO, -1, -1, -1);
+                if (r.code == EF_OK) r = ef_resign_row(g, m);
+                if (r.code == EF_OK) ef_sort_rows(m);
+            }
+            __syncwarp();
+            r = ef_bcast_res(r);
+            if (r.code != EF_OK) goto fallback;
+            return ef_ok();
+        }
+    }
+
+fallback:
+    __syncwarp();
+    {
+        EfResult r = ef_ok();
+        if (lane == 0) r = ef_menu(g, t, w, m);
+        __syncwarp();
+        return ef_bcast_res(r);
+    }
+}
+
+/* Phase 1 of split step (1 thread/block = 1 warp per game, blockDim = 1): zero inter-game warp
+ * divergence in ef_device_advance while isolating its 255-reg / 7.7 KB stack footprint from k_step_refresh_warp. */
+__global__ void k_step_advance(EfGame *games, EfCaps caps, int count, const EfTables *tables, EfResult *checks,
+                               EfMenu *menus, const int32_t *actions, int32_t *applied, int32_t *status,
+                               int32_t *winners, EfResult *results, const int32_t *counts, uint32_t *word,
+                               int32_t *step_state) {
+    int g = blockIdx.x;
     if (g >= count) return;
     int32_t a = actions[g];
     if (a == -1) {
         applied[g] = 0;
-    } else if (status[g] != EF_PLAYING || a < 0 || a >= counts[g]) {
-        applied[g] = 2;
-    } else {
-        applied[g] = 1;
-        EfResult r = ef_run_slot(g, games, caps, tables, checks, work, menus, views, a, status, winners, counts, o);
-        results[g] = r;
-        if (r.code != EF_OK) atomicAdd(&word[1], 1u);
+        if (status[g] != EF_PLAYING) atomicAdd(&word[0], 1u);
+        step_state[2 * g + 1] = 0;
+        return;
     }
-    if (status[g] != EF_PLAYING) atomicAdd(&word[0], 1u);
+    if (status[g] != EF_PLAYING || a < 0 || a >= counts[g]) {
+        applied[g] = 2;
+        if (status[g] != EF_PLAYING) atomicAdd(&word[0], 1u);
+        step_state[2 * g + 1] = 0;
+        return;
+    }
+    applied[g] = 1;
+    EfMenu *m = EF_MENU_AT(menus, caps, g);
+    step_state[2 * g] = m->len;
+    EfResult r = checks[g];
+    int need_refresh = 0;
+    if (r.code == EF_OK)
+        r = ef_device_step_head(EF_AT(games, caps, g), tables, m, a, &status[g], &winners[g], &need_refresh);
+    results[g] = r;
+    step_state[2 * g + 1] = (r.code == EF_OK && need_refresh) ? 1 : 2;
+}
+
+__global__ void k_slots_advance(EfGame *games, EfCaps caps, int count, const EfTables *tables, EfResult *checks,
+                                EfMenu *menus, const int32_t *index, int32_t *status, int32_t *winners,
+                                EfResult *results, int32_t *step_state) {
+    int g = blockIdx.x;
+    if (g >= count) return;
+    int32_t idx = index[g];
+    if (idx == -1) {
+        step_state[2 * g + 1] = 0;
+        return;
+    }
+    EfMenu *m = EF_MENU_AT(menus, caps, g);
+    step_state[2 * g] = m->len;
+    if (idx <= -3) {
+        int32_t st = idx == -4 ? EF_FAILED : EF_REFUSED;
+        status[g] = st;
+        winners[g] = 0;
+        checks[g] = ef_err(EF_ERR_INVARIANT, __LINE__);
+        results[g] = checks[g];
+        step_state[2 * g + 1] = 3;
+        return;
+    }
+    EfResult r = checks[g];
+    int need_refresh = 0;
+    if (r.code == EF_OK)
+        r = ef_device_step_head(EF_AT(games, caps, g), tables, m, idx, &status[g], &winners[g], &need_refresh);
+    results[g] = r;
+    step_state[2 * g + 1] = (r.code == EF_OK && need_refresh) ? 1 : 2;
+}
+
+/* Phase 2 of split step (1 warp per game, blockDim = (1, 32)): view, warp-parallel menu, previews,
+ * optional outputs, other_view, epilogue. Isolated from ef_device_advance for 2x SM occupancy & tiny stack. */
+__global__ void __launch_bounds__(32, 16)
+k_step_refresh_warp(const EfGame *games, EfCaps caps, int count, const EfTables *tables, EfResult *checks,
+                    EfMenuWork *work, EfMenu *menus, EfView *views, int32_t *status, int32_t *winners,
+                    EfResult *results, int32_t *counts, EfOut o, uint32_t *word, const int32_t *step_state) {
+    int g = blockIdx.x;
+    int lane = threadIdx.y;
+    if (g >= count) return;
+    int32_t mode = step_state[2 * g + 1];
+    if (mode == 0) return;
+    int32_t before = step_state[2 * g];
+    EfMenu *m = EF_MENU_AT(menus, caps, g);
+    EfView *view = EF_VIEW_AT(views, caps, g);
+    if (mode == 3) {
+        ef_slot_epilogue_warp(g, m, before, view, status[g], o, lane);
+        if (lane == 0) counts[g] = 0;
+        return;
+    }
+    const EfGame *game = EF_CAT(games, caps, g);
+    EfResult r = results[g];
+    if (mode == 1) {
+        int32_t mover = game->players[game->current_player_index].id;
+        r = ef_view_write_warp(game, tables, mover, view, lane);
+        if (r.code == EF_OK) {
+            ef_alias_u64 *seen64 = (ef_alias_u64 *)(void *)EF_SEEN(m);
+            int32_t words = m->cap >> 1;
+            for (int32_t k = lane; k < words; k += 32) seen64[k] = ~0ull;
+            __syncwarp();
+            r = ef_menu_warp(game, tables, &work[g], m, lane);
+            if (r.code == EF_OK && m->len == 0) r = ef_err(EF_ERR_NO_LEGAL_MOVE, 0);
+            if (r.code == EF_OK && lane == 0) status[g] = EF_PLAYING;
+            __syncwarp();
+        }
+    }
+    int32_t st = status[g];
+    if (r.code == EF_OK && st == EF_PLAYING && o.previews)
+        r = ef_menu_previews_warp(game, tables, m, o.previews + (size_t)g * (size_t)m->cap, lane);
+    if (r.code == EF_OK && st == EF_PLAYING && o.optional)
+        r = ef_slot_outputs_warp(g, game, tables, view, o.optional, o.cells, lane);
+    if (r.code == EF_OK && st == EF_PLAYING && o.other_views)
+        r = ef_other_view_warp(game, tables, (EfView *)((char *)o.other_views + o.view_size * (size_t)g), lane);
+    if (r.code != EF_OK) {
+        if (lane == 0) {
+            checks[g] = r;
+            status[g] = ef_error_is_failure(r.code) ? EF_FAILED : EF_REFUSED;
+            winners[g] = 0;
+        }
+        __syncwarp();
+        st = status[g];
+    }
+    ef_slot_epilogue_warp(g, m, before, view, st, o, lane);
+    if (lane == 0) {
+        counts[g] = m->len;
+        results[g] = r;
+        if (word) {
+            if (r.code != EF_OK) atomicAdd(&word[1], 1u);
+            if (st != EF_PLAYING) atomicAdd(&word[0], 1u);
+        }
+    }
 }
 
 /* A uniform random legal row per playing slot, never Resign (kind 35), -1 elsewhere: the
@@ -607,6 +1217,7 @@ struct EfDevice {
     EfOut out;
     EfOptional optional;   /* the host's copy of out.optional (all NULL when none was asked for) */
     int32_t *d_applied;
+    int32_t *d_step_state;   /* 2 int32 per slot: [2*g] = before m->len, [2*g+1] = refresh mode */
     uint32_t *d_word;
     uint64_t to_device, to_host;
     /* the device step's stream (blocking, so the default stream's work on this batch orders
@@ -726,6 +1337,7 @@ void ef_cuda_destroy(EfDevice *d) {
     cudaFree(d->out.other_players);
     cudaFree(d->out.other_tech);
     cudaFree(d->d_applied);
+    cudaFree(d->d_step_state);
     cudaFree(d->d_word);
     if (d->stepped) cudaEventDestroy(d->stepped);
     if (d->stream) cudaStreamDestroy(d->stream);
@@ -761,6 +1373,7 @@ EfDevice *ef_cuda_create(int32_t games, int32_t tile_cap, int32_t unit_cap, int3
     if (e == cudaSuccess) e = cudaMalloc(&d->out.players, n * EF_OUT_PLAYERS * EF_OUT_PLAYER_FIELDS * sizeof(int64_t));
     if (e == cudaSuccess) e = cudaMalloc(&d->out.tech, n * (size_t)(techs > 0 ? techs : 1) * sizeof(int16_t));
     if (e == cudaSuccess) e = cudaMalloc(&d->d_applied, n * sizeof(int32_t));
+    if (e == cudaSuccess) e = cudaMalloc(&d->d_step_state, 2 * n * sizeof(int32_t));
     if (e == cudaSuccess) e = cudaMalloc(&d->d_word, 2 * sizeof(uint32_t));
     if (e == cudaSuccess) e = cudaMallocHost((void **)&d->h_word, 2 * sizeof(uint32_t));
     if (e == cudaSuccess) e = cudaStreamCreate(&d->stream);
@@ -1076,9 +1689,14 @@ int ef_cuda_run_slots(EfDevice *d, const int32_t *index, int32_t threads) {
     if (w != cudaSuccess) return (int)w;
     cudaError_t e = ef_copy(d, d->d_index, index, (size_t)d->games * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) return (int)e;
-    k_slots<<<(unsigned)((d->games + threads - 1) / threads), (unsigned)threads>>>(
-        d->d_games, d->caps, d->games, d->d_tables, d->d_checks, d->d_work, d->d_menus, d->d_views, d->d_index, d->d_status,
-        d->d_winners, d->d_results, d->d_counts, d->out);
+    if (d->games > 0) {
+        k_slots_advance<<<(unsigned)d->games, 1u>>>(
+            d->d_games, d->caps, d->games, d->d_tables, d->d_checks, d->d_menus, d->d_index, d->d_status,
+            d->d_winners, d->d_results, d->d_step_state);
+        k_step_refresh_warp<<<dim3((unsigned)d->games, 1u, 1u), dim3(1u, 32u, 1u)>>>(
+            d->d_games, d->caps, d->games, d->d_tables, d->d_checks, d->d_work, d->d_menus, d->d_views, d->d_status,
+            d->d_winners, d->d_results, d->d_counts, d->out, NULL, d->d_step_state);
+    }
     e = cudaGetLastError();
     if (e == cudaSuccess) e = cudaDeviceSynchronize();
     return (int)e;
@@ -1186,10 +1804,15 @@ int ef_cuda_step_launch(EfDevice *d, uint64_t actions, int32_t threads) {
     if (threads <= 0 || threads > 1024 || d->in_flight) return (int)cudaErrorInvalidValue;
     cudaError_t e = cudaMemsetAsync(d->d_word, 0, 2 * sizeof(uint32_t), d->stream);
     if (e != cudaSuccess) return (int)e;
-    k_device_step<<<(unsigned)((d->games + threads - 1) / threads), (unsigned)threads, 0, d->stream>>>(
-        d->d_games, d->caps, d->games, d->d_tables, d->d_checks, d->d_work, d->d_menus, d->d_views,
-        (const int32_t *)(uintptr_t)actions, d->d_applied, d->d_status, d->d_winners, d->d_results, d->d_counts, d->out,
-        d->d_word);
+    if (d->games > 0) {
+        k_step_advance<<<(unsigned)d->games, 1u, 0, d->stream>>>(
+            d->d_games, d->caps, d->games, d->d_tables, d->d_checks, d->d_menus,
+            (const int32_t *)(uintptr_t)actions, d->d_applied, d->d_status, d->d_winners, d->d_results, d->d_counts,
+            d->d_word, d->d_step_state);
+        k_step_refresh_warp<<<dim3((unsigned)d->games, 1u, 1u), dim3(1u, 32u, 1u), 0, d->stream>>>(
+            d->d_games, d->caps, d->games, d->d_tables, d->d_checks, d->d_work, d->d_menus, d->d_views, d->d_status,
+            d->d_winners, d->d_results, d->d_counts, d->out, d->d_word, d->d_step_state);
+    }
     e = cudaGetLastError();
     if (e == cudaSuccess) e = ef_copy_async(d, d->h_word, d->d_word, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, d->stream);
     if (e == cudaSuccess) e = cudaEventRecord(d->stepped, d->stream);
