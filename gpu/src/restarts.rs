@@ -7,10 +7,12 @@
 //! Order is the caller's, never the threads': a page holds its games in the order they were
 //! given, and the bank hands pages out in the order they were queued.
 
+use crate::menu::Row;
 use crate::state as device;
 use engine_fast::reset::{self, Config};
+use engine_fast::state::Game;
 use engine_fast::tables::Tables;
-use engine_fast_batch::Status;
+use engine_fast_batch::{Status, SKIP};
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
@@ -305,6 +307,96 @@ impl Drop for Bank {
     }
 }
 
+/// Where a slot's game came from, while the device holds it.
+#[derive(Clone)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))] // used by batch (feature cuda) and host tests
+pub(crate) enum Origin {
+    /// started from this configuration
+    Config(Config),
+    /// put in as it is (`GpuBatch::load_game`)
+    Game(Arc<Game>),
+}
+
+/// Host-side mirror of one GPU batch slot (compiled on host builds too so reset/sync invariants
+/// are unit-tested without CUDA).
+#[derive(Clone, Default)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))] // used by batch (feature cuda) and host tests
+pub(crate) struct Slot {
+    pub(crate) status: Status,
+    pub(crate) reason: String,
+    pub(crate) winner: i32,
+    pub(crate) moves: Vec<Row>,
+    /// where the slot's game came from, while the device holds the game
+    pub(crate) config: Option<Origin>,
+    /// the board's tile count
+    pub(crate) tiles: usize,
+    /// the game as it started, for `game`'s parts the block does not hold; started again from
+    /// the configuration on the first `game` call
+    pub(crate) start: Option<Arc<Game>>,
+}
+
+/// Validate that every reset slot is in `0..len` and appears at most once.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))] // used by batch (feature cuda) and host tests
+pub(crate) fn validate_reset_slots(len: usize, games: &[(usize, Config)]) -> Result<(), String> {
+    if games.is_empty() {
+        return Ok(());
+    }
+    let mut named = vec![false; len];
+    for (slot, _) in games {
+        let seen = named.get_mut(*slot).ok_or("slot out of range")?;
+        if std::mem::replace(seen, true) {
+            return Err(format!("slot {slot} named twice"));
+        }
+    }
+    Ok(())
+}
+
+/// Build the `take_in` mask for `sync()`: slots backed by an active device game
+/// (`config.is_some()`) are refreshed from the device (`0`), while empty or host-refused/failed
+/// slots are skipped (`SKIP`) so their host status and reason stay intact.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))] // used by batch (feature cuda) and host tests
+pub(crate) fn sync_index(slots: &[Slot]) -> Vec<i32> {
+    slots
+        .iter()
+        .map(|s| if s.config.is_some() { 0 } else { SKIP })
+        .collect()
+}
+
+/// Update one host `Slot` mirror for a newly built reset game and return the `k_slots` command
+/// code (`-2` refresh uploaded block, `-3` refused on host, `-4` failed on host).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))] // used by batch (feature cuda) and host tests
+pub(crate) fn apply_place_outcome(
+    slot: &mut Slot,
+    config: &Config,
+    outcome: &Result<usize, (Status, String)>,
+    caps_tiles: usize,
+    mixed_boards: &mut bool,
+) -> i32 {
+    slot.moves.clear();
+    slot.winner = 0;
+    slot.reason.clear();
+    slot.start = None;
+    match outcome {
+        Ok(tiles) => {
+            *mixed_boards |= *tiles != caps_tiles;
+            slot.config = Some(Origin::Config(config.clone()));
+            slot.tiles = *tiles;
+            -2
+        }
+        Err((status, reason)) => {
+            // the device stops the slot too: it exports nothing of the game it held
+            slot.status = *status;
+            slot.reason = reason.clone();
+            slot.config = None;
+            if *status == Status::Failed {
+                -4
+            } else {
+                -3
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,5 +501,121 @@ mod tests {
         }
         assert!(bank.is_empty() && bank.front().unwrap().is_none());
         assert!(got == flat([r.page(c)]));
+    }
+
+    fn simple_config(seed: i32, size: i32) -> Config {
+        Config {
+            rules: 124,
+            seed,
+            size,
+            map: 2,
+            mode: 4,
+            tribes: vec![7, 7],
+            action_limit: 100,
+        }
+    }
+
+    #[test]
+    fn validate_reset_slots_rejects_oob_and_duplicates() {
+        assert!(validate_reset_slots(0, &[]).is_ok());
+        assert_eq!(
+            validate_reset_slots(0, &[(0, simple_config(1, 11))]).unwrap_err(),
+            "slot out of range"
+        );
+        assert!(validate_reset_slots(4, &[]).is_ok());
+        let valid = [
+            (3, simple_config(1, 11)),
+            (0, simple_config(2, 11)),
+            (2, simple_config(3, 11)),
+        ];
+        assert!(validate_reset_slots(4, &valid).is_ok());
+        let oob = [(0, simple_config(1, 11)), (4, simple_config(2, 11))];
+        assert_eq!(
+            validate_reset_slots(4, &oob).unwrap_err(),
+            "slot out of range"
+        );
+        let dup = [
+            (2, simple_config(1, 11)),
+            (1, simple_config(2, 11)),
+            (2, simple_config(3, 11)),
+        ];
+        assert_eq!(
+            validate_reset_slots(4, &dup).unwrap_err(),
+            "slot 2 named twice"
+        );
+    }
+
+    #[test]
+    fn place_outcome_and_sync_index_preserve_host_refusals_across_lazy_sync() {
+        let mut slots: Vec<Slot> = (0..4).map(|_| Slot::default()).collect();
+        let mut mixed = false;
+
+        // Fresh empty slots are skipped on sync.
+        assert_eq!(sync_index(&slots), vec![SKIP, SKIP, SKIP, SKIP]);
+
+        // Slot 0: valid reset on batch board size -> uploaded (-2), synced lazily on host read.
+        let c0 = simple_config(10, 11);
+        assert_eq!(
+            apply_place_outcome(&mut slots[0], &c0, &Ok(121), 121, &mut mixed),
+            -2
+        );
+        assert!(!mixed);
+        assert_eq!(slots[0].tiles, 121);
+        assert!(slots[0].config.is_some());
+
+        // Slot 1: host-refused reset -> device stops with -3, lazy sync skips slot 1 so host
+        // status and reason survive untouched.
+        let c1 = simple_config(11, 11);
+        slots[1].winner = 2;
+        slots[1].moves.push([1, 2, 3, 4, 5, 6]);
+        let refused = Err((Status::Refused, "unknown tribe".to_owned()));
+        assert_eq!(
+            apply_place_outcome(&mut slots[1], &c1, &refused, 121, &mut mixed),
+            -3
+        );
+        assert_eq!(slots[1].status, Status::Refused);
+        assert_eq!(slots[1].reason, "unknown tribe");
+        assert_eq!(slots[1].winner, 0);
+        assert!(slots[1].moves.is_empty());
+        assert!(slots[1].config.is_none());
+
+        // Slot 2: host-failed reset -> device stops with -4, lazy sync skips slot 2.
+        let c2 = simple_config(12, 11);
+        let failed = Err((Status::Failed, "panic in reset".to_owned()));
+        assert_eq!(
+            apply_place_outcome(&mut slots[2], &c2, &failed, 121, &mut mixed),
+            -4
+        );
+        assert_eq!(slots[2].status, Status::Failed);
+        assert_eq!(slots[2].reason, "panic in reset");
+        assert!(slots[2].config.is_none());
+
+        // Slot 3 stays empty.
+        assert_eq!(sync_index(&slots), vec![0, SKIP, SKIP, SKIP]);
+
+        // Re-resetting previously refused slot 1 with a valid smaller board clears reason, sets
+        // mixed_boards, and re-enables lazy sync for slot 1.
+        let c1_ok = simple_config(13, 8);
+        assert_eq!(
+            apply_place_outcome(&mut slots[1], &c1_ok, &Ok(64), 121, &mut mixed),
+            -2
+        );
+        assert!(mixed);
+        assert!(slots[1].reason.is_empty());
+        assert_eq!(slots[1].tiles, 64);
+        assert_eq!(sync_index(&slots), vec![0, 0, SKIP, SKIP]);
+
+        // Re-resetting previously active slot 0 with a refused config clears config/winner/moves
+        // and prevents sync from overwriting the refusal with stale device state.
+        slots[0].winner = 1;
+        slots[0].moves.push([0; 6]);
+        assert_eq!(
+            apply_place_outcome(&mut slots[0], &c0, &refused, 121, &mut mixed),
+            -3
+        );
+        assert_eq!(slots[0].status, Status::Refused);
+        assert_eq!(slots[0].winner, 0);
+        assert!(slots[0].moves.is_empty());
+        assert_eq!(sync_index(&slots), vec![SKIP, 0, SKIP, SKIP]);
     }
 }

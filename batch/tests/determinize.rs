@@ -1,5 +1,5 @@
-//! Upstream 0.3.0's `clone_slots` and `determinize_slot` beside this fork's `clone_slot` and
-//! `load_view_of`: two ways to a search root that do not disturb each other.
+//! Upstream's `clone_slots`, `determinize_slot` and `build_world_from_view` beside this fork's
+//! `clone_slot` and `load_view_of`: ways to a search root that do not disturb each other.
 
 use engine_fast::contract;
 use engine_fast::reset::{reset, Config};
@@ -105,10 +105,11 @@ fn a_determinized_slot_shows_the_seats_view_and_feeds_the_shadow_loader() {
             b.determinize_slot(k, det, seat, &spec).unwrap();
             assert_eq!(digest(&b, k), before, "{at}: the source changed");
             assert_eq!(b.status(det), Status::Playing, "{at}: {}", b.reason(det));
-            // the seat's view, but for who explored a lighthouse: `determinize_game` rebuilds
-            // every tile's explorers (`from_view` keeps a lighthouse's)
+            // the seat's view, but for the colour of a player it has not met (`met_colors`), and
+            // for who explored a lighthouse: `determinize_game` rebuilds every tile's explorers
+            // (`from_view` keeps a lighthouse's)
             let seen = |k: usize| {
-                let mut v = b.view(k).unwrap().clone();
+                let mut v = met_colors(b.view(k).unwrap().clone());
                 v.lighthouses
                     .iter_mut()
                     .for_each(|l| l.explorers = Default::default());
@@ -126,6 +127,11 @@ fn a_determinized_slot_shows_the_seats_view_and_feeds_the_shadow_loader() {
                 b.reason(shadow)
             );
             assert_eq!(b.view(shadow), b.view(det), "{at}: shadow's view");
+            // and its exported state loads as the same game
+            let state = b.export_state(det).unwrap();
+            b.load_state(shadow, &state).unwrap();
+            assert_eq!(b.export_state(shadow).unwrap(), state, "{at}: the state");
+            assert_eq!(b.view(shadow), b.view(det), "{at}: the loaded world's view");
             checked += 1;
         }
         // the determinized worlds play on by themselves: none breaks an engine invariant
@@ -205,6 +211,16 @@ fn view_of(g: &Game, t: &Tables, seat: i32) -> View {
     v
 }
 
+/// `v` with only the colours of the viewer, the players it has met and nature: since upstream
+/// 0.4.0 `determinize_game` gives an unmet opponent the default tribe and its colour, for the
+/// real colour tells the tribe.
+fn met_colors(mut v: View) -> View {
+    let met: Vec<i32> = v.players.iter().map(|p| i32::from(p.seat)).collect();
+    v.colors
+        .retain(|c| i32::from(c.0) == 255 || met.contains(&i32::from(c.0)));
+    v
+}
+
 fn at(v: &View, plane: &str, i: usize) -> i16 {
     v.tile_plane(view::plane(plane).unwrap())[i]
 }
@@ -279,7 +295,11 @@ fn an_unrevealed_resource_does_not_leak_from_the_source() {
             contract::digest(&b.export()),
             "belief {stated}: the worlds differ"
         );
-        assert_eq!(view_of(&a, &t, seat), v, "belief {stated}: view");
+        assert_eq!(
+            met_colors(view_of(&a, &t, seat)),
+            met_colors(v.clone()),
+            "belief {stated}: view"
+        );
         for i in (0..n).filter(|&i| at(&v, "explored", i) == 1) {
             let got = a.tiles[i].resource;
             if a.tiles[i].improvement.is_some() {
@@ -362,7 +382,11 @@ fn an_invisible_unit_is_kept_only_at_peace_with_its_owner() {
         let kept = owner == 2 && peace;
         assert_eq!(at(&v, "unit_kind", to) > 0, kept, "{what}: the view");
         assert_eq!(w.tiles[to].unit.is_some(), kept, "{what}: the world");
-        assert_eq!(view_of(&w, &t, seat), v, "{what}");
+        assert_eq!(
+            met_colors(view_of(&w, &t, seat)),
+            met_colors(v),
+            "{what}"
+        );
     }
 }
 
@@ -396,12 +420,16 @@ fn a_visible_enemys_displayed_health_is_kept() {
         let what = format!("{carrier:?}, promoted {promoted}, health {health}");
         let got = w.units[w.tiles[to].unit.unwrap() as usize];
         assert_eq!(got.health, (health + 9) / 10 * 10, "{what}");
-        assert_eq!(view_of(&w, &t, seat), v, "{what}");
+        assert_eq!(
+            met_colors(view_of(&w, &t, seat)),
+            met_colors(v),
+            "{what}"
+        );
     }
 }
 
-/// A lost city rising beside unexplored tiles reads their continents: on a board that records
-/// one continent (index 0) the rebuilt tiles must not name a second.
+/// A lost city rising beside tiles reads their continents, so a world must not name one it does
+/// not record.
 #[test]
 fn a_lost_city_rises_beside_hidden_tiles_on_a_board_of_one_continent() {
     // Aquarion, whose ruins under the open ocean are lost cities
@@ -410,7 +438,6 @@ fn a_lost_city_rises_beside_hidden_tiles_on_a_board_of_one_continent() {
     let one = g.continents().as_array().unwrap()[0].clone();
     g.set_continents(serde_json::json!([one]));
     let center = g.index(Xy { x: 5, y: 5 }).unwrap();
-    let w = g.width;
     for i in 0..g.tiles.len() {
         let c = g.tiles[i].coordinates;
         let (dx, dy) = ((c.x - 5).abs(), (c.y - 5).abs());
@@ -445,14 +472,10 @@ fn a_lost_city_rises_beside_hidden_tiles_on_a_board_of_one_continent() {
 
     let belief = Belief::new(g.tiles.len(), 2);
     let mut world = determinize_game(&g, &t, seat, &belief.spec()).unwrap();
+    // the world records no continents, so no tile may name one: `ruins.rs` looks it up
+    assert_eq!(world.continents(), &serde_json::json!([]));
     for x in world.tiles.iter() {
-        assert!(x.continent.is_none_or(|c| c == 0), "{:?}", x.coordinates);
-        if !g.tiles[(x.coordinates.y * w + x.coordinates.x) as usize]
-            .explorers
-            .contains(&seat)
-        {
-            assert_eq!(x.continent, None, "{:?}", x.coordinates);
-        }
+        assert_eq!(x.continent, None, "{:?}", x.coordinates);
     }
     let examine = engine_fast::menu::menu(&world, &t)
         .unwrap()
@@ -462,5 +485,6 @@ fn a_lost_city_rises_beside_hidden_tiles_on_a_board_of_one_continent() {
     engine_fast::step::advance(&mut world, &t, &examine.action).unwrap();
     let risen = world.tiles[center].improvement.unwrap();
     assert_eq!((risen.kind, world.tiles[center].owner), (1, seat));
-    assert_eq!(world.continents().as_array().unwrap().len(), 2);
+    // the city's own continent is the world's first
+    assert_eq!(world.continents().as_array().unwrap().len(), 1);
 }

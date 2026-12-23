@@ -227,9 +227,42 @@ class SearchTest(unittest.TestCase):
         self.assertEqual(batch.status()[3], 1)
         np.testing.assert_array_equal(batch.views()[0][3], batch.views()[0][0])
         self.assertEqual(batch.export_state(0), root)
-        if GPU:
-            with self.assertRaises(ValueError):
-                engine_fast.Batch(games=2, backend="gpu").clone_slots(0, [1])
+
+    def test_clone_pairs_is_copy_slots_with_the_sources_first(self):
+        for backend in BACKENDS:
+            batch = started(backend, games=6)
+            batch.clone_slots(0, [5])
+            batch.clone_pairs([0, 1, 0], [2, 3, 4])
+            for a, b in ((0, 5), (0, 2), (1, 3), (0, 4)):
+                assert_slots_equal(self, batch, a, batch, b, f"{backend}: slot {b}")
+            for srcs, dsts in (([0], [6]), ([6], [0]), ([0, 1], [2]), ([0, 1], [2, 2]), ([0, 1], [1, 2])):
+                with self.assertRaises(ValueError):
+                    batch.clone_pairs(srcs, dsts)
+            batch.clone_pairs([0], [2], rng_salts=[0])
+            assert_slots_equal(self, batch, 0, batch, 2, f"{backend}: no salt")
+            if backend == "cpu":
+                with self.assertRaises(ValueError):
+                    batch.clone_pairs([0], [2], rng_salts=[7])
+            else:
+                batch.clone_pairs([0], [2], rng_salts=[7])
+
+    def test_a_world_built_from_view_arrays_takes_the_search_calls(self):
+        batch = started("cpu", games=4)
+        tiles, scalars, players, tech = batch.views()
+        seat = int(scalars[0, engine_fast.SCALAR_FIELDS.index("viewer")])
+        zero = np.zeros(121, np.int16)
+        belief = [np.full(121, 3, np.int16)] + [zero] * 7
+        opponent = [[3 - seat], [7], np.zeros((1, tech.shape[1]), np.uint8), [5], [100]]
+        batch.build_world_from_view(
+            1, seat, tiles[0], scalars[0], players[0], tech[0], *belief, *opponent, rng_seed=3
+        )
+        self.assertEqual(batch.status()[1], 1, batch.reason(1))
+        np.testing.assert_array_equal(batch.views()[0][1], tiles[0])
+        batch.load_view(2, 1)
+        batch.load_state(3, batch.export_state(1))
+        for k in (2, 3):
+            self.assertEqual(batch.status()[k], 1, batch.reason(k))
+            np.testing.assert_array_equal(batch.views()[0][k], tiles[0])
 
     def test_max_moves(self):
         self.assertIsNone(engine_fast.Batch(games=1).max_moves)

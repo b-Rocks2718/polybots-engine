@@ -18,6 +18,10 @@ enum {
 #define EF_PROGRESSION_LIGHTHOUSES 4
 #define EF_PROGRESSION_SEATS 4
 #define EF_PROGRESSION_LEN (3 + EF_PROGRESSION_MONUMENTS + EF_MAX_TASKS * 3 + EF_PROGRESSION_LIGHTHOUSES * 6 + EF_PROGRESSION_SEATS * 2)
+/* outputs.rs SCOREBOARD: (seat, score) per non-Nature player, viewer first then ascending by seat */
+#define EF_SCOREBOARD_SEATS 4
+#define EF_SCOREBOARD_FIELDS 2
+#define EF_SCOREBOARD_LEN (EF_SCOREBOARD_SEATS * EF_SCOREBOARD_FIELDS)
 
 /* where one slot's optional outputs from the game go, NULL for one not asked for: per plane
  * one int16 per tile, the income (one int32), the city score (one int32 per tile) */
@@ -233,6 +237,41 @@ EF_FN void ef_progression_row(const EfGame *g, const EfView *v, int32_t *out) {
         at[2 * k] = ef_embassy_read(g, v->viewer, seat);
         at[2 * k + 1] = ef_embassy_read(g, seat, v->viewer);
     }
+}
+
+/* outputs.rs scoreboard_row: (seat, score) for every non-Nature player in the match, viewer
+ * first then remaining players ascending by seat, -1 past the end. Reads strictly player ids
+ * and scores (never tribe, relation, stars, cities, or tiles). */
+EF_FN EfResult ef_scoreboard_row(const EfGame *g, int32_t viewer, int64_t *out) {
+    for (int k = 0; k < EF_SCOREBOARD_LEN; k++) out[k] = -1;
+    if (viewer == EF_NATURE) return ef_err(EF_ERR_VIEW_PLAYER, 0);
+    int mi = ef_player_index(g, viewer);
+    if (mi == EF_NONE) return ef_err(EF_ERR_VIEW_PLAYER, 0);
+    int total = 1;
+    for (int i = 0; i < g->player_count; i++) {
+        int32_t id = g->players[i].id;
+        if (id != viewer && id != EF_NATURE) total++;
+    }
+    if (total > EF_SCOREBOARD_SEATS) return ef_err(EF_ERR_SCOREBOARD_ROWS, 0);
+    out[0] = (int64_t)g->players[mi].id;
+    out[1] = g->players[mi].score;
+    int count = 1;
+    for (int i = 0; i < g->player_count; i++) {
+        const EfPlayer *p = &g->players[i];
+        if (p->id == viewer || p->id == EF_NATURE) continue;
+        int k = count++;
+        int64_t seat = (int64_t)p->id;
+        int64_t score = p->score;
+        /* stable insertion by ascending seat (index 0 is the viewer) */
+        while (k > 1 && out[2 * (k - 1)] > seat) {
+            out[2 * k] = out[2 * (k - 1)];
+            out[2 * k + 1] = out[2 * (k - 1) + 1];
+            k--;
+        }
+        out[2 * k] = seat;
+        out[2 * k + 1] = score;
+    }
+    return ef_ok();
 }
 
 /* turns.rs other_seat: the next player after the one to move in turn order that is alive and

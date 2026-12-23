@@ -454,6 +454,9 @@ impl Batch {
         seat: i32,
         spec: &determinize::DeterminizeSpec<'_>,
     ) -> Result<(), String> {
+        if dst >= self.slots.len() {
+            return Err("dst slot out of range".into());
+        }
         let src_game = self
             .slots
             .get(src)
@@ -466,6 +469,27 @@ impl Batch {
         }
         let det = determinize::determinize_game(src_game, &self.tables, seat, spec)?;
         self.load_game(dst, det)
+    }
+
+    /// Build a fresh, engine-valid game in `dst` **purely from public view arrays + belief**
+    /// (never reading any source `Game`). Refuses the slot cleanly if engine invariants fail.
+    pub fn build_world_from_view(
+        &mut self,
+        dst: usize,
+        pub_view: &determinize::PublicViewSpec<'_>,
+        belief: &determinize::WorldBeliefSpec<'_>,
+        action_limit: i32,
+    ) -> Result<(), String> {
+        if dst >= self.slots.len() {
+            return Err("dst slot out of range".into());
+        }
+        let built = determinize::build_game_from_view_with_limit(
+            &self.tables,
+            pub_view,
+            belief,
+            action_limit,
+        )?;
+        self.load_game(dst, built)
     }
 
     /// The state of the game in `slot` as JSON (`Game::export`), which `load_state` takes back;

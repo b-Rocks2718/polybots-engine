@@ -58,6 +58,13 @@ extern "C" {
         slots: *const i32,
         games: *const EfGame,
     ) -> i32;
+    fn ef_cuda_clone_pairs(
+        device: *mut c_void,
+        srcs: *const i32,
+        dsts: *const i32,
+        rng_salts: *const u64,
+        count: i32,
+    ) -> i32;
     fn ef_cuda_run_views(device: *mut c_void, viewers: *const i32, threads: i32) -> i32;
     fn ef_cuda_read_views(
         device: *mut c_void,
@@ -112,6 +119,8 @@ pub struct Exports {
     pub city_score: u64,
     /// int32 x `PROGRESSION_LEN` per slot; 0 without
     pub progression: u64,
+    /// int64 x `SCOREBOARD_LEN` (`VIEW_SEATS` x 2) per slot; 0 without
+    pub scoreboard: u64,
     /// the other seat's view (`Outputs::other_view`), laid out as `tiles`, `scalars`,
     /// `players` and `tech` (its planes at `other_tiles + g * view_stride`); 0 without
     pub other_tiles: u64,
@@ -139,6 +148,8 @@ pub struct Outputs {
     pub city_score: bool,
     /// the mover's view's progression row
     pub progression: bool,
+    /// the scoreboard: `(seat, score)` for every non-Nature player from Turn 0
+    pub scoreboard: bool,
     /// per `Plane`, in `Plane::ALL` order
     pub planes: [bool; Plane::ALL.len()],
 }
@@ -154,6 +165,7 @@ impl Outputs {
                 "income" => o.income = true,
                 "city_score" => o.city_score = true,
                 "progression" => o.progression = true,
+                "scoreboard" => o.scoreboard = true,
                 n => match Plane::named(n) {
                     Some(p) => o.planes[p as usize] = true,
                     None => return Err(format!("unknown output {n:?}")),
@@ -185,6 +197,7 @@ impl Outputs {
             | (i32::from(self.income) << 2)
             | (i32::from(self.city_score) << 3)
             | (i32::from(self.progression) << 4)
+            | (i32::from(self.scoreboard) << 5)
             | planes
     }
 }
@@ -255,6 +268,67 @@ fn check(code: i32) -> Result<(), String> {
     } else {
         Err(format!("CUDA error {code}"))
     }
+}
+
+/// Validate `clone_pairs` arguments: matching lengths, all indices in `0..games`, pairwise
+/// distinct `dsts`, and `dsts` disjoint from `srcs` (so every pair executes race-free in parallel).
+/// Returns `(srcs_i32, dsts_i32)` ready for `DeviceBatch::clone_pairs_checked`.
+pub(crate) fn validate_clone_pairs(
+    games: usize,
+    srcs: &[usize],
+    dsts: &[usize],
+    rng_salts: Option<&[u64]>,
+) -> Result<(Vec<i32>, Vec<i32>), String> {
+    if srcs.len() != dsts.len() {
+        return Err("srcs and dsts must have the same length".into());
+    }
+    if let Some(salts) = rng_salts {
+        if salts.len() != srcs.len() {
+            return Err("rng_salts must have the same length as srcs and dsts".into());
+        }
+    }
+    let mut is_src = vec![false; games];
+    let mut s_i32 = Vec::with_capacity(srcs.len().min(games));
+    for &src in srcs {
+        *is_src.get_mut(src).ok_or("src slot out of range")? = true;
+        s_i32.push(src as i32);
+    }
+    let mut is_dst = vec![false; games];
+    let mut d_i32 = Vec::with_capacity(dsts.len().min(games));
+    for &dst in dsts {
+        if dst >= games {
+            return Err("dst slot out of range".into());
+        }
+        if is_src[dst] {
+            return Err(format!("dst slot {dst} also appears in srcs"));
+        }
+        if std::mem::replace(&mut is_dst[dst], true) {
+            return Err(format!("dst slot {dst} named twice"));
+        }
+        d_i32.push(dst as i32);
+    }
+    Ok((s_i32, d_i32))
+}
+
+/// Validate `src` and `dsts` for `clone_slots`, returning deduplicated targets with `dst != src`.
+pub(crate) fn dedup_clone_dsts(
+    games: usize,
+    src: usize,
+    dsts: &[usize],
+) -> Result<Vec<usize>, String> {
+    if src >= games {
+        return Err("src slot out of range".into());
+    }
+    let mut seen = vec![false; games];
+    seen[src] = true;
+    let mut targets = Vec::with_capacity(dsts.len().min(games));
+    for &dst in dsts {
+        let slot = seen.get_mut(dst).ok_or("dst slot out of range")?;
+        if !std::mem::replace(slot, true) {
+            targets.push(dst);
+        }
+    }
+    Ok(targets)
 }
 
 /// Free and total memory of GPU 0, in bytes.
@@ -405,6 +479,55 @@ impl DeviceBatch {
                 words.as_ptr().cast::<EfGame>(),
             )
         })
+    }
+
+    /// Copy `srcs[k]` into `dsts[k]` for every `k` directly in GPU memory in one kernel launch
+    /// (pairwise distinct `dsts`, disjoint from `srcs`). Non-zero `rng_salts[k]` are
+    /// SplitMix64-mixed into destination `k`'s `gameplay_seed` and `random_hash`.
+    pub fn clone_pairs(
+        &mut self,
+        srcs: &[usize],
+        dsts: &[usize],
+        rng_salts: Option<&[u64]>,
+    ) -> Result<(), String> {
+        let (s_i32, d_i32) = validate_clone_pairs(self.games, srcs, dsts, rng_salts)?;
+        self.clone_pairs_checked(&s_i32, &d_i32, rng_salts)
+    }
+
+    /// `clone_pairs` on indices already validated by `validate_clone_pairs`.
+    pub(crate) fn clone_pairs_checked(
+        &mut self,
+        srcs: &[i32],
+        dsts: &[i32],
+        rng_salts: Option<&[u64]>,
+    ) -> Result<(), String> {
+        if srcs.is_empty() {
+            return Ok(());
+        }
+        let count = i32::try_from(srcs.len()).map_err(|_| "too many pairs")?;
+        let salts_ptr = rng_salts.map_or(std::ptr::null(), <[u64]>::as_ptr);
+        // SAFETY: live handle; caller validated in-range srcs/dsts (pairwise distinct dsts
+        // disjoint from srcs) and optional rng_salts all of length `count`.
+        check(unsafe {
+            ef_cuda_clone_pairs(
+                self.handle,
+                srcs.as_ptr(),
+                dsts.as_ptr(),
+                salts_ptr,
+                count,
+            )
+        })
+    }
+
+    /// Copy slot `src` into every distinct slot in `dsts` directly in GPU memory (skipping `src`).
+    pub fn clone_slots(&mut self, src: usize, dsts: &[usize]) -> Result<(), String> {
+        let targets = dedup_clone_dsts(self.games, src, dsts)?;
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let s_i32 = vec![src as i32; targets.len()];
+        let d_i32: Vec<i32> = targets.into_iter().map(|d| d as i32).collect();
+        self.clone_pairs_checked(&s_i32, &d_i32, None)
     }
 
     /// Write every slot's view for its viewer on the device and wait for the kernel.

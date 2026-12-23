@@ -43,7 +43,7 @@ macOS, Intel:
     pip install https://github.com/polybots-dev/polybots-engine/releases/download/v0.2.0/engine_fast-0.2.0-cp311-abi3-macosx_11_0_x86_64.whl
 
 Those packages are upstream's builds: they have none of this fork's search calls (`copy_slots`,
-`snapshot`, `load_view`, `max_moves`, ...). This fork is version `0.3.1+m3` and keeps no built
+`snapshot`, `load_view`, `max_moves`, ...). This fork is version `0.4.0+m3` and keeps no built
 wheel in the repository: build it from source, as below.
 
 The release's Linux wheels need glibc 2.28 or later (Ubuntu 22.04: use its `python3.11`
@@ -62,7 +62,7 @@ only on a phone or tablet.
 To build the GPU backend from source, run `maturin build --release --features cuda` in
 `python/` on a machine with CUDA 12 and its `nvcc`. `EF_CUDA_ARCH` picks the GPU architecture
 (default `sm_86`, which runs on compute capability 8.6 to 8.9 only). The wheel it writes is
-named `engine_fast-0.3.1+m3-cp311-abi3-*.whl`. The device code takes several minutes to compile.
+named `engine_fast-0.4.0+m3-cp311-abi3-*.whl`. The device code takes several minutes to compile.
 
 ## Quick start
 
@@ -150,9 +150,15 @@ snapshots stay in device memory.
   with the default fill (a bridge's far bank and hidden units next to explored tiles are the
   misses). `hidden_enemy_nearby` is 0 on the player's units in a shadow, whatever `src` shows,
   unless `units` names the hidden unit (effects bit 3, so 8): read the warning from `src`.
-- `clear(slot)` empties a slot (a slot out of range is a `ValueError`), `clone_slots(src, dsts)` is upstream's `clone_slot` (a repeated
-  destination or the source itself is accepted), and `determinize_slot(src, dst, seat, ...)`
-  is upstream's belief determinizer, for games of two seats only (`ARCHITECTURE.md` compares it with
+- `clone_slots(src, dsts)` is upstream's `clone_slot` (a repeated destination or the source
+  itself is accepted). `clone_pairs(srcs, dsts, rng_salts=None)` is upstream's `copy_slots`, with
+  the arguments the other way round (sources first) and no destination that is also a source; on
+  the gpu backend a non-zero `rng_salts[i]` gives copy `i` a random stream of its own. Non-zero
+  salts raise on the cpu backend.
+- `clear(slot)` empties a slot (a slot out of range is a `ValueError`). `determinize_slot(src,
+  dst, seat, ...)` is upstream's belief determinizer, for games of two seats only, and
+  `build_world_from_view(dst, seat, tiles, scalars, players, tech, ...)` upstream's builder of a
+  game of two to four seats from view arrays and a belief (`ARCHITECTURE.md` compares them with
   `load_view`). These three are on the cpu backend only.
 
 ```python
@@ -225,6 +231,7 @@ boosts or a foreign city's population progress, so none is computed unless asked
 | `city_score` | `city_score()` | int32 `[games, size * size]` | per explored city, its score: base, (level + 1) x 50, progress x 5, and its monuments' growth |
 | `border_edges` | `border_edges()` | int16 `[games, size * size]` | per explored tile, the sides where its owner's territory ends, as bits: 1 north (y + 1), 2 south, 4 east, 8 west; 0 on an unowned tile |
 | `hidden_enemy_nearby` | `hidden_enemy_nearby()` | int16 `[games, size * size]` | 1 on each of the player to move's own panel units adjacent to an invisible foreign unit not at peace (the game's eye/detect indicator for Cloaks and Dinghies), 0 on its other own panel units, -1 elsewhere |
+| `scoreboard` | `scoreboard()` | int64 `[games, 4, 2]` | per non-Nature player in the match, `(seat, score)` from Turn 0 (`SCOREBOARD_FIELDS = ["seat", "score"]`), viewer first then remaining players in ascending seat order, -1 in unused rows and slots not playing; never includes tribe, relation, stars, or cities |
 | `progression` | `progression()` | int32 `[games, PROGRESSION_LEN]` (73) | the player's lists in fixed rows: units lost, start tile, revealed resources, monuments, tasks, lighthouses and embassies (below) |
 | `other_view` | `other_views()` | as `views()` | the view of the next seat in turn order after the player to move, dead players skipped (when every other player is dead, the next of them); -1 in slots not playing. For a critic that may see more than the player, never as a policy's input. Raises while a slot holds a loaded live game |
 

@@ -486,9 +486,9 @@ impl Game {
     }
 
     /// A checkpoint whose cleared board is given as tiles rather than as JSON: `rest` is the
-    /// checkpoint with an empty tile list. For `reset`, which would otherwise write every
-    /// tile as JSON only to read it back.
-    pub(crate) fn import_cleared(mut rest: Value, tiles: Vec<Tile>) -> Result<Game, String> {
+    /// checkpoint with an empty tile list. For `reset` and the batch's `determinize`, which would
+    /// otherwise write every tile as JSON only to read it back.
+    pub fn import_cleared(mut rest: Value, tiles: Vec<Tile>) -> Result<Game, String> {
         take(&mut rest, &["game", "state", "board", "tiles"])?;
         let side = Side {
             names: vec![None; tiles.len()],

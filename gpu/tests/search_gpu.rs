@@ -144,6 +144,11 @@ fn same_exports(x: &Exports, a: usize, b: usize, at: &str) {
         x.progression,
         engine_fast_batch::outputs::PROGRESSION_LEN as u64 * 4,
     );
+    cmp(
+        "scoreboard",
+        x.scoreboard,
+        engine_fast_batch::outputs::SCOREBOARD_LEN as u64 * 8,
+    );
     cmp("other scalars", x.other_scalars, 12);
     cmp("other players", x.other_players, 128);
     cmp("other tech", x.other_tech, x.techs as u64 * 2);
@@ -384,6 +389,66 @@ fn a_raised_legal_list_capacity_plays_as_the_cpu_batch() {
         let m = moves(&cpu, &mut rng, &[]);
         step(&mut cpu, &mut gpu, &m, &format!("step {s}"));
         compare(&cpu, &mut gpu, &format!("step {s}"), s % 50 == 0);
+    }
+}
+
+/// Upstream's `clone_pairs` / `clone_slots` and `reset_device` beside this fork's additions: at
+/// a legal-list capacity other than the default, on games put in with `load_state`, and with
+/// snapshots taken and restored while the host's copies are stale. The scoreboard follows all.
+#[test]
+fn upstreams_clones_and_device_resets_keep_to_this_forks_slots() {
+    let boards = |cpu: &Batch, gpu: &mut GpuBatch, at: &str| {
+        for k in 0..cpu.len() {
+            assert_eq!(
+                gpu.scoreboard(k).unwrap(),
+                cpu.scoreboard(k).unwrap(),
+                "{at}, slot {k}: scoreboard"
+            );
+        }
+    };
+    for rows in [1024, 4096] {
+        let n = 16;
+        let (src, _) = played(4, 16, 4, 30, Outputs::default());
+        let mut cpu = Batch::new(CATALOG, n, 4).unwrap();
+        let mut gpu = GpuBatch::with_rows(CATALOG, n, 4, 16, Outputs::all(), rows).unwrap();
+        // slots 0..4 loaded games, 4..8 started on the device alone
+        for k in 0..4 {
+            let state = src.export_state(k).unwrap();
+            cpu.load_state(k, &state).unwrap();
+            gpu.load_state(k, &state).unwrap();
+        }
+        let starts: Vec<(usize, Config)> = (4..8).map(|k| (k, config(k, 16))).collect();
+        cpu.reset(&starts).unwrap();
+        gpu.reset_device(&starts).unwrap();
+        // stale here: the copies and the snapshot are read back on the next host call
+        let snap = gpu.snapshot(&[0, 4]).unwrap();
+        let cpu_snap = [cpu.snapshot(0).unwrap(), cpu.snapshot(4).unwrap()];
+        gpu.clone_pairs(&[0, 1, 2, 5], &[8, 9, 10, 11], None)
+            .unwrap();
+        cpu.copy_slots(&[(8, 0), (9, 1), (10, 2), (11, 5)]).unwrap();
+        let x = gpu.exports().unwrap();
+        for (a, b) in [(0, 8), (1, 9), (2, 10), (5, 11)] {
+            same_exports(&x, a, b, &format!("{rows} rows, {a} into {b}"));
+        }
+        compare(&cpu, &mut gpu, &format!("{rows} rows, cloned"), true);
+        boards(&cpu, &mut gpu, &format!("{rows} rows, cloned"));
+        gpu.clone_slots(3, &[12, 13, 12, 3]).unwrap();
+        cpu.clone_slots(3, &[12, 13, 12, 3]).unwrap();
+        let mut rng = Rng(77 + rows as u64);
+        for s in 0..60 {
+            let at = format!("{rows} rows, step {s}");
+            let m = moves(&cpu, &mut rng, &[]);
+            step(&mut cpu, &mut gpu, &m, &at);
+            compare(&cpu, &mut gpu, &at, s % 20 == 0);
+            boards(&cpu, &mut gpu, &at);
+        }
+        gpu.reset_device(&starts[1..]).unwrap();
+        cpu.reset(&starts[1..]).unwrap();
+        gpu.restore(&snap, &[14, 0], &[0, 1]).unwrap();
+        cpu.restore(14, &cpu_snap[0]).unwrap();
+        cpu.restore(0, &cpu_snap[1]).unwrap();
+        compare(&cpu, &mut gpu, &format!("{rows} rows, restored"), true);
+        boards(&cpu, &mut gpu, &format!("{rows} rows, restored"));
     }
 }
 

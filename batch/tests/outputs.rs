@@ -10,7 +10,9 @@ use engine_fast::queries::{self, UnitStats, UNKNOWN};
 use engine_fast::reset::Config;
 use engine_fast::state::{Game, Unit};
 use engine_fast::tables::Tables;
-use engine_fast_batch::outputs::{Plane, PROGRESSION_LEN};
+use engine_fast_batch::outputs::{
+    scoreboard_row, Plane, PROGRESSION_LEN, SCOREBOARD_FIELDS, SCOREBOARD_LEN, VIEW_SEATS,
+};
 use engine_fast_batch::{Applied, Batch, Status, SKIP};
 
 const CATALOG: &str = include_str!("../../rules/rules-124.json");
@@ -109,6 +111,7 @@ fn the_outputs_equal_the_queries() {
         assert_eq!(batch.income(i).unwrap(), None);
         assert_eq!(batch.city_score(i), None);
         assert_eq!(batch.progression(i).unwrap(), None);
+        assert_eq!(batch.scoreboard(i).unwrap(), None);
         for p in Plane::ALL {
             assert_eq!(batch.plane(i, p).unwrap(), None, "{p:?}");
         }
@@ -164,6 +167,21 @@ fn the_outputs_equal_the_queries() {
             let row = batch.progression(i).unwrap().unwrap();
             assert_eq!(row.len(), PROGRESSION_LEN);
             assert_eq!(row, progression_again(g, &t, mover), "{at}: progression");
+            let sb = batch.scoreboard(i).unwrap().unwrap();
+            assert_eq!(sb.len(), SCOREBOARD_LEN);
+            let mut want_sb = vec![0; SCOREBOARD_LEN];
+            scoreboard_row(g, mover, &mut want_sb).unwrap();
+            assert_eq!(sb, want_sb, "{at}: scoreboard");
+            let mut q_sb = Vec::new();
+            queries::scoreboard(g, mover, &mut q_sb).unwrap();
+            assert_eq!(q_sb.len(), c.tribes.len(), "{at}: scoreboard count");
+            assert_eq!(sb[0], i64::from(mover), "{at}: scoreboard viewer first");
+            for (k, &[seat, score]) in q_sb.iter().enumerate() {
+                assert_eq!(&sb[2 * k..2 * k + 2], &[seat, score], "{at}: scoreboard row {k}");
+            }
+            for k in q_sb.len()..VIEW_SEATS {
+                assert_eq!(&sb[2 * k..2 * k + 2], &[-1, -1], "{at}: scoreboard pad {k}");
+            }
             let embassies = row[PROGRESSION_LEN - 8..].iter().filter(|&&v| v > 0).count();
             *seen.entry("embassy").or_default() += embassies;
             let plane = &want[1];
@@ -309,5 +327,103 @@ fn hidden_enemy_nearby_detects_adjacent_invisible_hostiles_only() {
         Plane::HiddenEnemyNearby.of(&g, &t, viewer).unwrap()[own_tile],
         UNKNOWN,
         "temporary explorer must be UNKNOWN"
+    );
+}
+
+#[test]
+fn scoreboard_lists_all_non_nature_seats_from_turn_zero_and_sorts_deterministically() {
+    assert_eq!(SCOREBOARD_FIELDS, ["seat", "score"]);
+    let t = Tables::compile(CATALOG).unwrap();
+    let cfg = Config {
+        rules: 124,
+        seed: 91,
+        size: 11,
+        map: 2,
+        mode: 4,
+        tribes: vec![7, 4, 16],
+        action_limit: DECISIONS,
+    };
+    let mut g = engine_fast::reset::reset(&cfg, CATALOG, &t).unwrap();
+    // On Turn 0, viewer 1 has not met seats 2 or 3: view.players has only seat 1, while
+    // scoreboard lists seats 1, 2, 3 (excluding Nature 255) with live scores and -1 in slot 3.
+    let mut v = engine_fast::view::View::default();
+    engine_fast::view::write(&g, &t, 1, &mut v).unwrap();
+    assert_eq!(v.players.len(), 1);
+    assert_eq!(v.players[0].seat, 1);
+
+    let mut row = vec![0i64; SCOREBOARD_LEN];
+    scoreboard_row(&g, 1, &mut row).unwrap();
+    assert_eq!(row[0], 1);
+    assert_eq!(row[2], 2);
+    assert_eq!(row[4], 3);
+    assert_eq!(&row[6..8], &[-1, -1]);
+    for seat in [1i32, 2, 3] {
+        let p = g.player(seat).unwrap();
+        let pos = (0..3).find(|&k| row[2 * k] == i64::from(seat)).unwrap();
+        assert_eq!(row[2 * pos + 1], p.score);
+        assert!(p.score > 0);
+    }
+
+    // Viewer 2 comes first, then remaining non-Nature seats 1 and 3 in ascending order even when
+    // g.players is stored out of seat order or a seat is marked wiped/resigned.
+    g.players.reverse();
+    let idx3 = g.players.iter().position(|p| p.action.id == 3).unwrap();
+    g.players[idx3].wiped_at_command = 10;
+    g.players[idx3].resigned_at_command = 10;
+    g.players[idx3].score = 1234;
+    scoreboard_row(&g, 2, &mut row).unwrap();
+    assert_eq!(
+        row,
+        vec![
+            2,
+            g.player(2).unwrap().score,
+            1,
+            g.player(1).unwrap().score,
+            3,
+            1234,
+            -1,
+            -1,
+        ]
+    );
+
+    // Mutating unmet player's tribe/stars/cities/tech with fixed score changes zero entries.
+    let before = row.clone();
+    let idx1 = g.players.iter().position(|p| p.action.id == 1).unwrap();
+    g.players[idx1].tribe = 17;
+    g.players[idx1].action.currency = 999;
+    g.players[idx1].cities = 9;
+    g.players[idx1].available_tech.push(5);
+    scoreboard_row(&g, 2, &mut row).unwrap();
+    assert_eq!(row, before);
+
+    // Large u32 scores (> i32::MAX) survive losslessly in i64.
+    let big = i64::from(u32::MAX);
+    g.players[idx1].score = big;
+    scoreboard_row(&g, 2, &mut row).unwrap();
+    assert_eq!(row[2], 1);
+    assert_eq!(row[3], big);
+
+    // Boundary & error checks: wrong buffer length, missing viewer, Nature (255) viewer, > 4 seats.
+    let mut short = vec![0i64; SCOREBOARD_LEN - 1];
+    assert!(scoreboard_row(&g, 2, &mut short).is_err());
+    assert_eq!(
+        scoreboard_row(&g, 99, &mut row).unwrap_err(),
+        "view for a missing player"
+    );
+    assert_eq!(
+        scoreboard_row(&g, 255, &mut row).unwrap_err(),
+        "view for a missing player"
+    );
+    let mut five = g.clone();
+    five.players.retain(|p| p.action.id != 255);
+    let mut p4 = five.players[0];
+    p4.action.id = 4;
+    let mut p5 = five.players[0];
+    p5.action.id = 5;
+    five.players.push(p4);
+    five.players.push(p5);
+    assert_eq!(
+        scoreboard_row(&five, 1, &mut row).unwrap_err(),
+        "a scoreboard larger than its rows"
     );
 }

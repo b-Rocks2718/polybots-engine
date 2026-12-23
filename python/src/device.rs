@@ -66,7 +66,7 @@ impl DeviceArray {
 /// slots not playing); with the optional outputs also each by its name in `OUTPUTS` (`previews`
 /// int16 `[games, max_rows, 4]`; the planes int16 `[games, size * size]`; `income` int32
 /// `[games]`; `city_score` int32 `[games, size * size]`; `progression` int32 `[games,
-/// PROGRESSION_LEN]`), and the other seat's view as `other_tiles`, `other_scalars`,
+/// PROGRESSION_LEN]`; `scoreboard` int64 `[games, 4, 2]`), and the other seat's view as `other_tiles`, `other_scalars`,
 /// `other_players` and `other_tech`, laid out as the mover's (`other_views`).
 pub fn arrays<'py>(
     py: Python<'py>,
@@ -130,6 +130,15 @@ pub fn arrays<'py>(
     if x.progression != 0 {
         let row = vec![g, PROGRESSION_LEN as u64];
         list.push(("progression".to_owned(), "<i4", row, None, x.progression));
+    }
+    if x.scoreboard != 0 {
+        list.push((
+            "scoreboard".to_owned(),
+            "<i8",
+            vec![g, 4, 2],
+            None,
+            x.scoreboard,
+        ));
     }
     if x.other_tiles != 0 {
         list.extend([

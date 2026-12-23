@@ -47,7 +47,7 @@ pub fn legal_previews(g: &Game, t: &Tables) -> Result<(Vec<Move>, Vec<[i16; 4]>)
 }
 
 /// The optional outputs a batch can be made with, by name.
-pub const OUTPUTS: [&str; 14] = [
+pub const OUTPUTS: [&str; 15] = [
     "previews",
     "defence",
     "income",
@@ -62,6 +62,7 @@ pub const OUTPUTS: [&str; 14] = [
     "border_edges",
     "progression",
     "hidden_enemy_nearby",
+    "scoreboard",
 ];
 
 /// The optional outputs that are one int16 plane over the tiles for the player to move
@@ -251,7 +252,29 @@ pub fn other_view(g: &Game, t: &Tables) -> Result<Option<View>, String> {
 /// hands them out, and how many player rows there are: the viewer, then up to three it has met.
 pub const SCALAR_FIELDS: [&str; 3] = ["viewer", "turn", "stars"];
 pub const PLAYER_FIELDS: [&str; 4] = ["seat", "tribe", "relation", "score"];
+pub const SCOREBOARD_FIELDS: [&str; 2] = ["seat", "score"];
 pub const VIEW_SEATS: usize = 4;
+/// int64 entries in one `scoreboard` row (`VIEW_SEATS` rows of `SCOREBOARD_FIELDS`)
+pub const SCOREBOARD_LEN: usize = VIEW_SEATS * SCOREBOARD_FIELDS.len();
+
+/// Every non-Nature player's `(seat, score)` laid out in fixed-size rows (`VIEW_SEATS` rows of
+/// `SCOREBOARD_FIELDS`), viewer first then remaining players in ascending seat order, -1 past the
+/// end. Refuses a game with more non-Nature seats than `VIEW_SEATS`.
+pub fn scoreboard_row(g: &Game, viewer: i32, out: &mut [i64]) -> Result<(), String> {
+    if out.len() != SCOREBOARD_LEN {
+        return Err("scoreboard row buffer has wrong length".into());
+    }
+    let mut entries = Vec::with_capacity(VIEW_SEATS);
+    queries::scoreboard(g, viewer, &mut entries)?;
+    if entries.len() > VIEW_SEATS {
+        return Err("a scoreboard larger than its rows".into());
+    }
+    out.fill(-1);
+    for (row, entry) in out.chunks_mut(SCOREBOARD_FIELDS.len()).zip(&entries) {
+        row.copy_from_slice(entry);
+    }
+    Ok(())
+}
 
 /// Lay `v` out in fixed-size rows, -1 where unused: `tiles` its planes (`v.tiles` exactly),
 /// `scalars` the `SCALAR_FIELDS`, `players` `VIEW_SEATS` rows of `PLAYER_FIELDS`, `tech` its
@@ -346,6 +369,18 @@ impl Batch {
         };
         let mut out = vec![0; PROGRESSION_LEN];
         progression_row(g, v, &mut out)?;
+        Ok(Some(out))
+    }
+
+    /// The player to move's `scoreboard` row (`scoreboard_row`): `(seat, score)` for every
+    /// non-Nature player in the match, viewer first then ascending by seat, -1 in unused rows.
+    /// None when the slot is not playing.
+    pub fn scoreboard(&self, slot: usize) -> Result<Option<Vec<i64>>, String> {
+        let Some((g, mover)) = self.playing(slot) else {
+            return Ok(None);
+        };
+        let mut out = vec![0; SCOREBOARD_LEN];
+        scoreboard_row(g, mover, &mut out)?;
         Ok(Some(out))
     }
 

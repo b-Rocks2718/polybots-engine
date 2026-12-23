@@ -10,7 +10,7 @@
 
 use engine_fast::reset::Config;
 use engine_fast::view::View;
-use engine_fast_batch::outputs::{view_rows, Plane, OUTPUTS, PROGRESSION_LEN};
+use engine_fast_batch::outputs::{view_rows, Plane, OUTPUTS, PROGRESSION_LEN, SCOREBOARD_LEN};
 use engine_fast_batch::{Applied, Batch, Status, SKIP};
 use engine_fast_gpu::batch::GpuBatch;
 use engine_fast_gpu::device::{peek, Buffer, Exports, Outputs};
@@ -227,6 +227,12 @@ fn compare(cpu: &Batch, x: &Exports, first: usize, at: &str) {
             let want = cpu.progression(k).unwrap().unwrap_or_else(|| vec![-1; PROGRESSION_LEN]);
             assert_eq!(got, want, "{at}, slot {k}: progression");
         }
+        if x.scoreboard != 0 {
+            let mut got = vec![0i64; SCOREBOARD_LEN];
+            peek(x.scoreboard + slot * SCOREBOARD_LEN as u64 * 8, &mut got).unwrap();
+            let want = cpu.scoreboard(k).unwrap().unwrap_or_else(|| vec![-1; SCOREBOARD_LEN]);
+            assert_eq!(got, want, "{at}, slot {k}: scoreboard");
+        }
     }
 }
 
@@ -295,8 +301,8 @@ fn lockstep_of(
         (outputs.previews, outputs.other_view, outputs.income)
     );
     assert_eq!(
-        (x.city_score != 0, x.progression != 0),
-        (outputs.city_score, outputs.progression)
+        (x.city_score != 0, x.progression != 0, x.scoreboard != 0),
+        (outputs.city_score, outputs.progression, outputs.scoreboard)
     );
     for p in Plane::ALL {
         assert_eq!(x.plane_outputs[p as usize] != 0, outputs.plane(p), "{p:?}");
@@ -439,6 +445,7 @@ fn optional_arrays(x: &Exports, slots: usize) -> Vec<(String, Vec<u8>)> {
     take("income", x.income, g * 4);
     take("city_score", x.city_score, g * cells * 4);
     take("progression", x.progression, g * PROGRESSION_LEN * 4);
+    take("scoreboard", x.scoreboard, g * SCOREBOARD_LEN * 8);
     take("other_scalars", x.other_scalars, g * 12);
     take("other_players", x.other_players, g * 128);
     take("other_tech", x.other_tech, g * x.techs as usize * 2);
@@ -605,6 +612,7 @@ fn a_step_in_flight_refuses_other_calls() {
     gpu.step_launch(actions.ptr, actions.bytes).unwrap();
     assert!(gpu.sync().is_err());
     assert!(gpu.reset(&configs(1, 11, 10)).is_err());
+    assert!(gpu.reset_device(&configs(1, 11, 10)).is_err());
     assert!(gpu.step_device(actions.ptr, actions.bytes).is_err());
     assert!(gpu.step_launch(actions.ptr, actions.bytes).is_err());
     assert!(gpu.game(0).is_err());
@@ -637,4 +645,151 @@ fn mixed_boards_refuse_the_device_arrays() {
     assert!(gpu.exports().is_err());
     let actions = Buffer::new(8).unwrap();
     assert!(gpu.step_device(actions.ptr, actions.bytes).is_err());
+}
+
+/// `reset_device` updates the device arrays with zero D2H traffic (no `read_slots` or
+/// `read_rows`), both on an initial reset and mid-loop when `stale`, matches the CPU batch on
+/// device exports and after lazy `sync()` (host-refused reasons included), rejects bad slots
+/// atomically without touching traffic or breaking the batch, and leaves host-mode `reset`
+/// semantics intact.
+#[test]
+fn reset_device_skips_host_readback_and_matches_cpu() {
+    let (slots, size) = (16usize, 11i32);
+    let mut cpu = Batch::new(CATALOG, slots, 4).unwrap();
+    let mut gpu = GpuBatch::with_outputs(CATALOG, slots, 4, size as usize, Outputs::all()).unwrap();
+    let starts = configs(slots, size, 9100);
+
+    // Empty reset_device before any games: zero traffic both ways.
+    let t0 = gpu.traffic();
+    gpu.reset_device(&[]).unwrap();
+    assert_eq!(gpu.traffic(), t0);
+
+    // Initial reset_device: zero D2H bytes, device exports match CPU bit for bit.
+    cpu.reset(&starts).unwrap();
+    let before = gpu.traffic();
+    gpu.reset_device(&starts).unwrap();
+    let after = gpu.traffic();
+    assert_eq!(after.1 - before.1, 0, "initial reset_device copied to host");
+    let x = gpu.exports().unwrap();
+    compare(&cpu, &x, 0, "after initial reset_device");
+
+    // Step forward in device mode (batch is now stale).
+    let mut actions = Buffer::new(4 * slots as u64).unwrap();
+    let mut rng = 42u64;
+    let mut applied = vec![Applied::Skipped; slots];
+    for step in 0..15 {
+        let moves = choose(&cpu, &mut rng);
+        actions.write(&moves).unwrap();
+        gpu.step_device(actions.ptr, actions.bytes).unwrap();
+        cpu.step(&moves, &mut applied).unwrap();
+        compare(&cpu, &x, 0, &format!("step {step}"));
+    }
+
+    // Invalid reset_device calls fail atomically with zero traffic and do not break the batch.
+    let t_err = gpu.traffic();
+    let mut oob = configs(1, size, 9200);
+    oob[0].0 = slots;
+    assert!(gpu.reset_device(&oob).is_err());
+    let dup = vec![
+        (0, configs(1, size, 9201).remove(0).1),
+        (0, configs(1, size, 9202).remove(0).1),
+    ];
+    assert!(gpu.reset_device(&dup).is_err());
+    assert_eq!(gpu.traffic(), t_err);
+    compare(&cpu, &x, 0, "after rejected reset_device");
+
+    // Mid-loop reset_device while stale: one valid game and one host-refused config, zero D2H.
+    let mut again = configs(2, size, 9300);
+    again[0].0 = 2;
+    again[1].0 = 5;
+    again[1].1.tribes = vec![999, 999];
+    cpu.reset(&again).unwrap();
+    let before_mid = gpu.traffic();
+    gpu.reset_device(&again).unwrap();
+    let after_mid = gpu.traffic();
+    assert_eq!(
+        after_mid.1 - before_mid.1,
+        0,
+        "mid-loop reset_device copied to host"
+    );
+    compare(&cpu, &x, 0, "after mid-loop reset_device");
+
+    // Continue stepping in device mode directly after reset_device without calling sync().
+    for step in 0..8 {
+        let moves = choose(&cpu, &mut rng);
+        actions.write(&moves).unwrap();
+        gpu.step_device(actions.ptr, actions.bytes).unwrap();
+        cpu.step(&moves, &mut applied).unwrap();
+        compare(&cpu, &x, 0, &format!("post-reset step {step}"));
+    }
+
+    // Consecutive reset_device before sync: flip slot 5 (Refused -> Valid) and slot 2
+    // (Valid -> Refused), then clone both while stale -> zero D2H across all three calls.
+    let mut flip = configs(2, size, 9350);
+    flip[0].0 = 5;
+    flip[1].0 = 2;
+    flip[1].1.tribes = vec![999, 999];
+    cpu.reset(&flip).unwrap();
+    let before_flip = gpu.traffic();
+    gpu.reset_device(&flip).unwrap();
+    assert_eq!(gpu.traffic().1 - before_flip.1, 0, "flip reset_device D2H");
+    cpu.clone_slots(5, &[7]).unwrap();
+    cpu.clone_slots(2, &[6]).unwrap();
+    gpu.clone_pairs(&[5, 2], &[7, 6], None).unwrap();
+    assert_eq!(gpu.traffic().1 - before_flip.1, 0, "stale clone_pairs D2H");
+    compare(&cpu, &x, 0, "after flip reset_device and stale clone_pairs");
+
+    // Empty reset_device while stale: zero traffic both ways.
+    let t_empty = gpu.traffic();
+    gpu.reset_device(&[]).unwrap();
+    assert_eq!(gpu.traffic(), t_empty);
+
+    // Lazy sync reconciles every slot's host mirror and preserves host-refused reasons (including
+    // cloned slot 6).
+    gpu.sync().unwrap();
+    for k in 0..slots {
+        assert_eq!(gpu.status(k), cpu.status(k), "slot {k}: status");
+        assert_eq!(gpu.winner(k), cpu.winner(k), "slot {k}: winner");
+        assert_eq!(gpu.moves(k), cpu.moves(k), "slot {k}: moves");
+        if cpu.status(k) != Status::Failed {
+            assert_eq!(gpu.reason(k), cpu.reason(k), "slot {k}: reason");
+        }
+    }
+    assert_eq!(gpu.status(5), Status::Playing);
+    assert_eq!(gpu.status(7), Status::Playing);
+    assert_eq!(gpu.status(2), Status::Refused);
+    assert_eq!(gpu.status(6), Status::Refused);
+    assert!(!gpu.reason(2).is_empty());
+    assert_eq!(gpu.reason(6), gpu.reason(2));
+
+    // HostViews cache invalidation: populate mover & other views while !stale, then reset_device
+    // slot 0 and verify view() and other_view() return the new game's views.
+    let old_view = gpu.view(0).unwrap().cloned();
+    let _old_other = gpu.other_view(0).unwrap().cloned();
+    assert!(old_view.is_some());
+    let mut new_zero = configs(1, size, 9390);
+    new_zero[0].0 = 0;
+    cpu.reset(&new_zero).unwrap();
+    let before_v = gpu.traffic();
+    gpu.reset_device(&new_zero).unwrap();
+    assert_eq!(gpu.traffic().1 - before_v.1, 0, "view-invalidation reset D2H");
+    assert_eq!(gpu.view(0).unwrap(), cpu.view(0));
+    assert_eq!(gpu.other_view(0).unwrap(), cpu.other_view(0).unwrap().as_ref());
+
+    // Host-mode reset(&[]) while stale syncs and leaves host mirror non-stale.
+    let moves = choose(&cpu, &mut rng);
+    actions.write(&moves).unwrap();
+    gpu.step_device(actions.ptr, actions.bytes).unwrap();
+    cpu.step(&moves, &mut applied).unwrap();
+    gpu.reset(&[]).unwrap();
+    assert_eq!(gpu.status(0), cpu.status(0));
+    assert_eq!(gpu.moves(0), cpu.moves(0));
+
+    // Host-mode reset() still leaves host mirror non-stale so status/moves work without sync().
+    let mut fresh = configs(1, size, 9400);
+    fresh[0].0 = 2;
+    cpu.reset(&fresh).unwrap();
+    gpu.reset(&fresh).unwrap();
+    assert_eq!(gpu.status(2), Status::Playing);
+    assert_eq!(gpu.moves(2), cpu.moves(2));
 }

@@ -84,8 +84,8 @@ This file goes from the top down:
 | --- | --- |
 | `frame/src/lib.rs` | value types shared by the crates: coordinates, actions, legal-list entries, attack previews |
 | `batch/src/lib.rs` | `Batch`: slots, `reset`, `step`, statuses, legal moves and views |
-| `batch/src/outputs.rs` | the batch's optional outputs (attack previews, a unit panel's defence, maximum health, movement and attack modifier, income, city work, units, siege and score, border edges, the hidden-enemy warning, the progression lists, the other seat's view) and stepping by action-table slot |
-| `batch/src/determinize.rs` | upstream's belief determinizer: a copy of a real game with one opponent's hidden state replaced from sampled arrays |
+| `batch/src/outputs.rs` | the batch's optional outputs (attack previews, a unit panel's defence, maximum health, movement and attack modifier, income, city work, units, siege and score, border edges, hidden-enemy warning, the progression lists, the scoreboard, the other seat's view) and stepping by action-table slot |
+| `batch/src/determinize.rs` | upstream's belief determinizers: `determinize_game`, a copy of a real two-player game with the opponent's hidden state replaced from sampled arrays, and `build_game_from_view`, a game of two to four players from one seat's view arrays and a belief alone |
 | `batch/src/table.rs` | the action table: its layout (`SCHEMA`), encoding a legal move to a slot and back, the legal mask |
 | `batch/src/bin/batch_bench.rs`, `table_check.rs` | CPU throughput benchmark; the action table's coverage over random games |
 | `gpu/kernel/` | the rules in C: one header per area, mirroring `src/` (`step.h`, `menu.h`, `view.h`, ...); `twin.c` builds them for the host, `device.cu` for CUDA |
@@ -157,13 +157,12 @@ partial rules.
   config, extras, fill)` puts in the shadow game `Game::from_view` builds from one seat's
   view, and `load_view_of(dst, src, fill)` the shadow of what the player to move in `src`
   sees. A copied, restored or loaded slot plays exactly as the slot or game it came from.
-- **Two ways to a search root.** `load_view_of` (`src/from_view.rs`) builds a new game from the
+- **Three ways to a search root.** `load_view_of` (`src/from_view.rs`) builds a new game from the
   mover's view alone, so nothing hidden can reach it, for two to four seats, on both backends.
-  `determinize_slot` (`batch/src/determinize.rs`, from upstream 0.3.0, CPU only) edits a copy of
-  the real game. It knows one opponent, so it refuses a game of more than two seats. The copy
-  also keeps the real game's start configuration (its map seed) and recorded continents, which
-  `export_state` writes out. The caller's belief must hold the ruins the view hints at, and a
-  lighthouse's explorers are lost.
+  From upstream, both CPU only (`batch/src/determinize.rs`): `build_world_from_view` builds one
+  from view arrays the caller passes (an Arena turn's, for example) and a full belief, for two to
+  four seats. `determinize_slot` edits a copy of the real game. It knows one opponent, so it
+  refuses a game of more than two seats, and a lighthouse's explorers are lost.
 - **`hidden_enemy_nearby` in a shadow.** The plane reads invisible units, which the view leaves
   out, so in a slot made by `load_view_of` it is 0 on all the mover's units even where the real
   game warns. Read it from the real slot; to bring a warning into the shadow, name the hidden
@@ -190,6 +189,8 @@ partial rules.
   two kernel launches whatever the number of slots (pack the sources into a staging buffer,
   unpack into the destinations), and only the slot lists cross to the device. The staging
   buffer is allocated on first use; a batch that never copies holds no more memory than before.
+  Upstream's `clone_pairs` and `clone_slots` copy the same arrays (`ef_regions`) straight from
+  slot to slot in one launch, since none of their destinations is a source.
 - **The legal-list capacity** is chosen per batch (`with_rows`, Python `max_moves=`): a power of
   two from 64 to 16 384, default 2048. A slot's list takes `8 + 28 x capacity` bytes (rows
   and their hash) and its attack previews `8 x capacity`; at the default the layout is the one

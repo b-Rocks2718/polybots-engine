@@ -6,10 +6,15 @@ use ::engine_fast::from_view::{Fill, TileFill, UnitFill};
 use ::engine_fast::reset::Config;
 use ::engine_fast::state::Game;
 use ::engine_fast::view::{View, TILE_PLANES};
-use batch::outputs::{Plane, OUTPUTS, PLAYER_FIELDS, PROGRESSION_LEN, SCALAR_FIELDS, VIEW_SEATS};
+use batch::outputs::{
+    Plane, OUTPUTS, PLAYER_FIELDS, PROGRESSION_LEN, SCALAR_FIELDS, SCOREBOARD_FIELDS, VIEW_SEATS,
+};
 use engine_fast_batch as batch;
 use numpy::ndarray::{Array1, Array2, Array3, Axis};
-use numpy::{AllowTypeChange, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayLike1};
+use numpy::{
+    AllowTypeChange, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayLike1, PyArrayLikeDyn,
+    PyReadonlyArray1,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use sha2::Digest;
@@ -63,6 +68,77 @@ fn slice<T>(row: Option<&mut [T]>) -> PyResult<&mut [T]> {
     row.ok_or_else(|| refuse("array layout".into()))
 }
 
+/// Flatten a 1D or 2D numpy array-like in standard row-major order into a `Vec<T>`, validating
+/// exact 2D axis lengths when `ndim == 2` so transposed arrays are rejected cleanly.
+fn flat_vec_checked_2d<T: numpy::Element + Copy>(
+    name: &str,
+    arr: PyArrayLikeDyn<'_, T, AllowTypeChange>,
+    expected_rows: Option<usize>,
+    expected_cols: Option<usize>,
+) -> PyResult<Vec<T>> {
+    let view = arr.as_array();
+    match view.ndim() {
+        1 => {}
+        2 => {
+            let shape = view.shape();
+            if let Some(r) = expected_rows {
+                if shape[0] != r {
+                    return Err(refuse(format!(
+                        "{name} 2D shape {shape:?} expected {r} rows"
+                    )));
+                }
+            }
+            if let Some(c) = expected_cols {
+                if shape[1] != c {
+                    return Err(refuse(format!(
+                        "{name} 2D shape {shape:?} expected {c} columns"
+                    )));
+                }
+            }
+        }
+        d => {
+            return Err(refuse(format!("{name} must be 1D or 2D, got {d}D")));
+        }
+    }
+    Ok(view.as_standard_layout().iter().copied().collect())
+}
+
+/// Extract own researched tech IDs from either:
+/// - a multi-hot `uint8` / `bool` mask of exact length `tech_ids` (returning indices where non-zero), or
+/// - a signed integer array of tech IDs padded with `-1` (matching `Batch.views()[3]` and Arena `Turn.tech`).
+fn extract_own_tech(obj: &Bound<'_, PyAny>, tech_ids: usize) -> PyResult<Vec<i16>> {
+    if let Ok(mask) = obj.extract::<PyReadonlyArray1<'_, u8>>() {
+        let view = mask.as_array();
+        if view.len() != tech_ids || view.len() > i16::MAX as usize {
+            return Err(refuse(format!(
+                "uint8 tech mask length {} must equal tech_ids ({tech_ids})",
+                view.len()
+            )));
+        }
+        return Ok(view
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| (v != 0).then_some(i as i16))
+            .collect());
+    }
+    if let Ok(mask) = obj.extract::<PyReadonlyArray1<'_, bool>>() {
+        let view = mask.as_array();
+        if view.len() != tech_ids || view.len() > i16::MAX as usize {
+            return Err(refuse(format!(
+                "bool tech mask length {} must equal tech_ids ({tech_ids})",
+                view.len()
+            )));
+        }
+        return Ok(view
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| v.then_some(i as i16))
+            .collect());
+    }
+    let ids: PyArrayLike1<'_, i16, AllowTypeChange> = obj.extract()?;
+    Ok(ids.as_array().iter().copied().collect())
+}
+
 /// `(tiles, scalars, players, tech)` of `Batch.views`.
 type Views<'py> = (
     Bound<'py, PyArray3<i16>>,
@@ -91,7 +167,8 @@ macro_rules! each {
 }
 
 impl Inner {
-    /// The host calls see the device's state after device steps (`step_device`).
+    /// The host calls see the device's state after device calls (`step_device`, `reset_device`,
+    /// `restart_finished`).
     fn sync(&mut self) -> Result<(), String> {
         match self {
             Inner::Cpu(_) => Ok(()),
@@ -106,7 +183,69 @@ impl Inner {
         each!(self, b => b.tech_ids())
     }
     fn reset(&mut self, games: &[(usize, Config)]) -> Result<(), String> {
-        each!(self, b => b.reset(games))
+        match self {
+            Inner::Cpu(b) => b.reset(games),
+            // Every Python host read calls `sync()` before reading slot state, so device-side
+            // reset skips full-batch D2H readback (`read_slots` + `read_rows`) with identical
+            // semantics for both host-mode and device-mode callers.
+            #[cfg(feature = "cuda")]
+            Inner::Gpu(b) => b.reset_device(games),
+        }
+    }
+    fn clone_slots(&mut self, src: usize, dsts: &[usize]) -> Result<(), String> {
+        each!(self, b => b.clone_slots(src, dsts))
+    }
+    fn clone_pairs(
+        &mut self,
+        srcs: &[usize],
+        dsts: &[usize],
+        rng_salts: Option<&[u64]>,
+    ) -> Result<(), String> {
+        match self {
+            Inner::Cpu(b) => {
+                if srcs.len() != dsts.len() {
+                    return Err("srcs and dsts must have the same length".into());
+                }
+                if let Some(salts) = rng_salts {
+                    if salts.len() != srcs.len() {
+                        return Err("rng_salts must have the same length as srcs and dsts".into());
+                    }
+                    if salts.iter().any(|&s| s != 0) {
+                        return Err(
+                            "clone_pairs: non-zero rng_salts require the gpu backend".into()
+                        );
+                    }
+                }
+                let games = b.len();
+                let mut is_src = vec![false; games];
+                for &src in srcs {
+                    *is_src.get_mut(src).ok_or("src slot out of range")? = true;
+                }
+                let mut is_dst = vec![false; games];
+                for &dst in dsts {
+                    if dst >= games {
+                        return Err("dst slot out of range".into());
+                    }
+                    if is_src[dst] {
+                        return Err(format!("dst slot {dst} also appears in srcs"));
+                    }
+                    if std::mem::replace(&mut is_dst[dst], true) {
+                        return Err(format!("dst slot {dst} named twice"));
+                    }
+                }
+                let mut by_src: std::collections::BTreeMap<usize, Vec<usize>> =
+                    std::collections::BTreeMap::new();
+                for (&src, &dst) in srcs.iter().zip(dsts.iter()) {
+                    by_src.entry(src).or_default().push(dst);
+                }
+                for (src, group) in by_src {
+                    b.clone_slots(src, &group)?;
+                }
+                Ok(())
+            }
+            #[cfg(feature = "cuda")]
+            Inner::Gpu(b) => b.clone_pairs(srcs, dsts, rng_salts),
+        }
     }
     fn step(&mut self, moves: &[i32], applied: &mut [batch::Applied]) -> Result<(), String> {
         each!(self, b => b.step(moves, applied))
@@ -152,6 +291,9 @@ impl Inner {
     }
     fn progression(&mut self, slot: usize) -> Result<Option<Vec<i32>>, String> {
         each!(self, b => b.progression(slot))
+    }
+    fn scoreboard(&mut self, slot: usize) -> Result<Option<Vec<i64>>, String> {
+        each!(self, b => b.scoreboard(slot))
     }
     fn copy_slots(&mut self, pairs: &[(usize, usize)]) -> Result<(), String> {
         each!(self, b => b.copy_slots(pairs))
@@ -662,6 +804,26 @@ impl Batch {
         self.rows(py, PROGRESSION_LEN, rows)
     }
 
+    /// Every non-Nature player's `(seat, score)` from Turn 0 (viewer first, then remaining seats
+    /// in ascending order; see `SCOREBOARD_FIELDS`), int64 `[games, 4, 2]`, -1 in unused rows and
+    /// in slots not playing. Never includes tribe, relation, stars, or cities. Needs
+    /// `outputs=("scoreboard",)`.
+    fn scoreboard<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<i64>>> {
+        self.asked("scoreboard")?;
+        self.inner.sync().map_err(refuse)?;
+        let n = self.inner.len();
+        let mut out = Array3::from_elem((n, VIEW_SEATS, SCOREBOARD_FIELDS.len()), -1i64);
+        for slot in 0..n {
+            if let Some(row) = self.inner.scoreboard(slot).map_err(refuse)? {
+                out.index_axis_mut(Axis(0), slot)
+                    .as_slice_mut()
+                    .unwrap()
+                    .copy_from_slice(&row);
+            }
+        }
+        Ok(out.into_pyarray(py))
+    }
+
     fn __len__(&self) -> usize {
         self.inner.len()
     }
@@ -1061,10 +1223,41 @@ impl Batch {
         Ok(())
     }
 
-    /// Copy slot `src` into every slot index in `dsts` in RAM (cpu backend only).
-    fn clone_slots(&mut self, src: usize, dsts: Vec<usize>) -> PyResult<()> {
-        let b = self.cpu_mut("clone_slots")?;
-        b.clone_slots(src, &dsts).map_err(refuse)
+    /// Copy slot `src` into every slot index in `dsts` in memory (RAM on the cpu backend, VRAM on
+    /// the gpu backend with no host round-trip for game state).
+    fn clone_slots(&mut self, py: Python<'_>, src: usize, dsts: Vec<usize>) -> PyResult<()> {
+        let inner = &mut self.inner;
+        py.allow_threads(|| inner.clone_slots(src, &dsts))
+            .map_err(refuse)
+    }
+
+    /// Copy each `srcs[k]` into `dsts[k]` in a single batched call (pairwise distinct `dsts`,
+    /// disjoint from `srcs`). On the gpu backend, executes all pairs in one CUDA kernel launch
+    /// directly in VRAM and optionally SplitMix64-mixes non-zero `rng_salts[k]` into destination
+    /// `k`'s `gameplay_seed` and `random_hash` (`has_random_hash = 1`) so counterfactual forks draw
+    /// independent RNG. Non-zero `rng_salts` require the gpu backend.
+    #[pyo3(signature = (srcs, dsts, rng_salts=None))]
+    fn clone_pairs(
+        &mut self,
+        py: Python<'_>,
+        srcs: PyArrayLike1<i64, AllowTypeChange>,
+        dsts: PyArrayLike1<i64, AllowTypeChange>,
+        rng_salts: Option<PyArrayLike1<u64, AllowTypeChange>>,
+    ) -> PyResult<()> {
+        let srcs_v: Vec<usize> = srcs
+            .as_array()
+            .iter()
+            .map(|&s| usize::try_from(s).map_err(|_| refuse("src slot out of range".into())))
+            .collect::<PyResult<_>>()?;
+        let dsts_v: Vec<usize> = dsts
+            .as_array()
+            .iter()
+            .map(|&d| usize::try_from(d).map_err(|_| refuse("dst slot out of range".into())))
+            .collect::<PyResult<_>>()?;
+        let salts_v: Option<Vec<u64>> = rng_salts.map(|a| a.as_array().iter().copied().collect());
+        let inner = &mut self.inner;
+        py.allow_threads(|| inner.clone_pairs(&srcs_v, &dsts_v, salts_v.as_deref()))
+            .map_err(refuse)
     }
 
     /// Build a sanitized belief-determinized copy of `src` in `dst` for viewer `seat` (cpu backend
@@ -1114,6 +1307,183 @@ impl Batch {
             rng_seed,
         };
         b.determinize_slot(src, dst, seat, &spec).map_err(refuse)
+    }
+
+    /// Build a fresh, engine-valid game in `dst` purely from public view arrays (matching
+    /// `Batch.views()` or Arena `Turn`) plus a belief sample (cpu backend only; never reads any
+    /// source `Game`). Supports 2–4 players, naval `water`/`carry` units with passengers,
+    /// invisible enemy units on explored or unexplored tiles, and custom opponent explored masks.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        dst,
+        seat,
+        tiles,
+        scalars,
+        players,
+        tech,
+        terrain,
+        resource,
+        improvement,
+        owner,
+        unit_kind,
+        unit_owner,
+        unit_health,
+        city_level,
+        opp_seats,
+        opp_tribes,
+        opp_tech,
+        opp_stars,
+        opp_score,
+        rng_seed,
+        map_type=2,
+        mode=4,
+        city_work=None,
+        city_units=None,
+        city_siege=None,
+        border_edges=None,
+        hidden_enemy_nearby=None,
+        progression=None,
+        pending_kind=None,
+        pending_tile=None,
+        pending_opponent=None,
+        hidden_unit_kind=None,
+        hidden_unit_owner=None,
+        hidden_unit_health=None,
+        opp_explored=None,
+        action_limit=1200,
+    ))]
+    fn build_world_from_view(
+        &mut self,
+        dst: usize,
+        seat: i32,
+        tiles: PyArrayLikeDyn<'_, i16, AllowTypeChange>,
+        scalars: PyArrayLike1<'_, i32, AllowTypeChange>,
+        players: PyArrayLikeDyn<'_, i64, AllowTypeChange>,
+        tech: &Bound<'_, PyAny>,
+        terrain: PyArrayLike1<'_, i16, AllowTypeChange>,
+        resource: PyArrayLike1<'_, i16, AllowTypeChange>,
+        improvement: PyArrayLike1<'_, i16, AllowTypeChange>,
+        owner: PyArrayLike1<'_, i16, AllowTypeChange>,
+        unit_kind: PyArrayLike1<'_, i16, AllowTypeChange>,
+        unit_owner: PyArrayLike1<'_, i16, AllowTypeChange>,
+        unit_health: PyArrayLike1<'_, i16, AllowTypeChange>,
+        city_level: PyArrayLike1<'_, i16, AllowTypeChange>,
+        opp_seats: PyArrayLike1<'_, i32, AllowTypeChange>,
+        opp_tribes: PyArrayLike1<'_, i32, AllowTypeChange>,
+        opp_tech: PyArrayLikeDyn<'_, u8, AllowTypeChange>,
+        opp_stars: PyArrayLike1<'_, i32, AllowTypeChange>,
+        opp_score: PyArrayLike1<'_, i64, AllowTypeChange>,
+        rng_seed: i64,
+        map_type: i32,
+        mode: i32,
+        city_work: Option<PyArrayLike1<'_, i16, AllowTypeChange>>,
+        city_units: Option<PyArrayLike1<'_, i16, AllowTypeChange>>,
+        city_siege: Option<PyArrayLike1<'_, i16, AllowTypeChange>>,
+        border_edges: Option<PyArrayLike1<'_, i16, AllowTypeChange>>,
+        hidden_enemy_nearby: Option<PyArrayLike1<'_, i16, AllowTypeChange>>,
+        progression: Option<PyArrayLike1<'_, i32, AllowTypeChange>>,
+        pending_kind: Option<i32>,
+        pending_tile: Option<i32>,
+        pending_opponent: Option<i32>,
+        hidden_unit_kind: Option<PyArrayLike1<'_, i16, AllowTypeChange>>,
+        hidden_unit_owner: Option<PyArrayLike1<'_, i16, AllowTypeChange>>,
+        hidden_unit_health: Option<PyArrayLike1<'_, i16, AllowTypeChange>>,
+        opp_explored: Option<PyArrayLikeDyn<'_, u8, AllowTypeChange>>,
+        action_limit: i32,
+    ) -> PyResult<()> {
+        let size = self.size;
+        if size <= 0 {
+            return Err(refuse("invalid board size".into()));
+        }
+        let cells = (size as usize)
+            .checked_mul(size as usize)
+            .ok_or_else(|| refuse("board size overflow".into()))?;
+        let b = self.cpu_mut("build_world_from_view")?;
+        let tech_ids = b.tech_ids();
+        let opp_seats_v: Vec<i32> = opp_seats.as_array().iter().copied().collect();
+        let num_opps = opp_seats_v.len();
+
+        let tiles_v = flat_vec_checked_2d("tiles", tiles, Some(TILE_PLANES.len()), Some(cells))?;
+        let scalars_v: Vec<i32> = scalars.as_array().iter().copied().collect();
+        let players_v = flat_vec_checked_2d("players", players, None, Some(PLAYER_FIELDS.len()))?;
+        let tech_v = extract_own_tech(tech, tech_ids)?;
+        let city_work_v: Option<Vec<i16>> =
+            city_work.map(|a| a.as_array().iter().copied().collect());
+        let city_units_v: Option<Vec<i16>> =
+            city_units.map(|a| a.as_array().iter().copied().collect());
+        let city_siege_v: Option<Vec<i16>> =
+            city_siege.map(|a| a.as_array().iter().copied().collect());
+        let border_edges_v: Option<Vec<i16>> =
+            border_edges.map(|a| a.as_array().iter().copied().collect());
+        let hidden_enemy_nearby_v: Option<Vec<i16>> =
+            hidden_enemy_nearby.map(|a| a.as_array().iter().copied().collect());
+        let progression_v: Option<Vec<i32>> =
+            progression.map(|a| a.as_array().iter().copied().collect());
+
+        let terrain_v: Vec<i16> = terrain.as_array().iter().copied().collect();
+        let resource_v: Vec<i16> = resource.as_array().iter().copied().collect();
+        let improvement_v: Vec<i16> = improvement.as_array().iter().copied().collect();
+        let owner_v: Vec<i16> = owner.as_array().iter().copied().collect();
+        let unit_kind_v: Vec<i16> = unit_kind.as_array().iter().copied().collect();
+        let unit_owner_v: Vec<i16> = unit_owner.as_array().iter().copied().collect();
+        let unit_health_v: Vec<i16> = unit_health.as_array().iter().copied().collect();
+        let city_level_v: Vec<i16> = city_level.as_array().iter().copied().collect();
+        let hidden_unit_kind_v: Option<Vec<i16>> =
+            hidden_unit_kind.map(|a| a.as_array().iter().copied().collect());
+        let hidden_unit_owner_v: Option<Vec<i16>> =
+            hidden_unit_owner.map(|a| a.as_array().iter().copied().collect());
+        let hidden_unit_health_v: Option<Vec<i16>> =
+            hidden_unit_health.map(|a| a.as_array().iter().copied().collect());
+        let opp_tribes_v: Vec<i32> = opp_tribes.as_array().iter().copied().collect();
+        let opp_tech_v = flat_vec_checked_2d("opp_tech", opp_tech, Some(num_opps), None)?;
+        let opp_stars_v: Vec<i32> = opp_stars.as_array().iter().copied().collect();
+        let opp_score_v: Vec<i64> = opp_score.as_array().iter().copied().collect();
+        let opp_explored_v: Option<Vec<u8>> = opp_explored
+            .map(|oe| flat_vec_checked_2d("opp_explored", oe, Some(num_opps), Some(cells)))
+            .transpose()?;
+
+        let pub_view = batch::determinize::PublicViewSpec {
+            width: size,
+            height: size,
+            map_type,
+            mode,
+            seat,
+            tiles: &tiles_v,
+            scalars: &scalars_v,
+            players: &players_v,
+            tech: &tech_v,
+            city_work: city_work_v.as_deref(),
+            city_units: city_units_v.as_deref(),
+            city_siege: city_siege_v.as_deref(),
+            border_edges: border_edges_v.as_deref(),
+            hidden_enemy_nearby: hidden_enemy_nearby_v.as_deref(),
+            progression: progression_v.as_deref(),
+            pending_kind,
+            pending_tile,
+            pending_opponent,
+        };
+        let belief = batch::determinize::WorldBeliefSpec {
+            terrain: &terrain_v,
+            resource: &resource_v,
+            improvement: &improvement_v,
+            owner: &owner_v,
+            unit_kind: &unit_kind_v,
+            unit_owner: &unit_owner_v,
+            unit_health: &unit_health_v,
+            city_level: &city_level_v,
+            hidden_unit_kind: hidden_unit_kind_v.as_deref(),
+            hidden_unit_owner: hidden_unit_owner_v.as_deref(),
+            hidden_unit_health: hidden_unit_health_v.as_deref(),
+            opp_seats: &opp_seats_v,
+            opp_tribes: &opp_tribes_v,
+            opp_tech: &opp_tech_v,
+            opp_stars: &opp_stars_v,
+            opp_score: &opp_score_v,
+            opp_explored: opp_explored_v.as_deref(),
+            rng_seed,
+        };
+        b.build_world_from_view(dst, &pub_view, &belief, action_limit)
+            .map_err(refuse)
     }
 
     /// Per slot: 0 empty, 1 playing, 2 ended, 3 truncated, 4 refused, 5 failed (`STATUS`).
@@ -1320,6 +1690,7 @@ fn python_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
             .collect::<Vec<_>>(),
     )?;
     m.add("PROGRESSION_LEN", PROGRESSION_LEN)?;
+    m.add("SCOREBOARD_FIELDS", SCOREBOARD_FIELDS.to_vec())?;
     m.add("PREVIEW_FIELDS", batch::outputs::PREVIEW_FIELDS.to_vec())?;
     #[cfg(feature = "cuda")]
     m.add_class::<device::DeviceArray>()?;
