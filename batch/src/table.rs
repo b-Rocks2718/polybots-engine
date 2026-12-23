@@ -6,7 +6,8 @@
 //!
 //! Layout, `T` tiles, `t` a tile index (`y * side + x`):
 //! - global, 96 slots from 0: EndTurn, EndMatch, Resign; diplomacy by the opponent's seat
-//!   relative to the mover; Research by technology id;
+//!   relative to the mover (the fourth and fifth seats after it, which games of five and six
+//!   seats have, in the slots before the first three); Research by technology id;
 //! - unit, 20 per tile: kinds with a source and no target;
 //! - attack, 49 per tile: the target in the 7 x 7 window around the source;
 //! - tile, 138 per tile: kinds with a target and no source (Build and Train by id);
@@ -15,7 +16,9 @@
 use crate::Move;
 
 /// The layout's name and widths, for a run's configuration to record (and hash): a model
-/// trained on one layout reads only that layout.
+/// trained on one layout reads only that layout. (Games of five and six seats use slots this
+/// text leaves unnamed, 3 to 12, for diplomacy with the fourth and fifth seats after the mover;
+/// the text, which runs have hashed, is left as it was: nothing it names has moved.)
 pub const SCHEMA: &str = "action-table v1: global 96 (end turn 0, end match 1, resign 2, \
 diplomacy 14 + 5 (seat - mover - 1 mod seats) + j with j treaty, decline, accept, break, embassy, \
 research 32 + id), unit 20 per tile (recover, heal others, capture, disband, promote, examine \
@@ -47,7 +50,29 @@ const BUILD: i32 = 1;
 const TRAIN: i32 = 5;
 const CITY_REWARD: i32 = 11;
 const DIPLOMACY: usize = 14;
+/// diplomacy with the fourth and fifth seats after the mover
+const FAR_DIPLOMACY: usize = 3;
 const RESEARCH_AT: usize = 32;
+
+/// The first of the five slots of diplomacy with the seat `rel` after the mover.
+fn diplomacy_at(rel: usize) -> usize {
+    if rel <= 3 {
+        DIPLOMACY + 5 * (rel - 1)
+    } else {
+        FAR_DIPLOMACY + 5 * (rel - 4)
+    }
+}
+
+/// `diplomacy_at` back from any of the five slots: (rel, which of the five).
+fn diplomacy_of(slot: usize) -> Option<(usize, usize)> {
+    let at = |first: usize, rel: usize| {
+        let k = slot.checked_sub(first)?;
+        Some((k / 5 + rel, k % 5))
+    };
+    at(DIPLOMACY, 1)
+        .filter(|&(rel, _)| rel <= 3)
+        .or(at(FAR_DIPLOMACY, 4).filter(|&(rel, _)| rel <= 5))
+}
 
 /// The unit block's channels: (kind, option, name), -1 for no option. Channels past the end
 /// and 10 (Boost: no unit in the rule data has it) are kept for later.
@@ -135,13 +160,11 @@ pub fn describe(c: Channel) -> String {
         Channel::Global(0) => "EndTurn".into(),
         Channel::Global(1) => "EndMatch".into(),
         Channel::Global(2) => "Resign".into(),
-        Channel::Global(s) if (DIPLOMACY..DIPLOMACY + 15).contains(&s) => format!(
-            "{} seat +{}",
-            diplomacy[(s - DIPLOMACY) % 5],
-            (s - DIPLOMACY) / 5 + 1
-        ),
         Channel::Global(s) if s >= RESEARCH_AT => format!("Research {}", s - RESEARCH_AT),
-        Channel::Global(s) => format!("global reserved {s}"),
+        Channel::Global(s) => match diplomacy_of(s) {
+            Some((rel, j)) => format!("{} seat +{rel}", diplomacy[j]),
+            None => format!("global reserved {s}"),
+        },
         Channel::Unit(k) => UNIT
             .get(k)
             .map_or(format!("unit reserved {k}"), |u| u.2.into()),
@@ -166,10 +189,11 @@ pub struct Frame {
 
 impl Frame {
     /// Whether the table is laid out for this frame: a side the engine plays (8, 11 to 30),
-    /// two to four seats, and a mover among them.
+    /// two to six seats, and a mover among them.
     pub fn valid(&self) -> Result<(), String> {
         let side = self.side == 8 || (11..=30).contains(&self.side);
-        if side && (2..=4).contains(&self.seats) && (1..=self.seats).contains(&self.mover) {
+        let seats = engine_fast::inline::seats_admitted(self.seats.max(0) as usize);
+        if side && seats && (1..=self.seats).contains(&self.mover) {
             Ok(())
         } else {
             Err(format!("no table for {self:?}"))
@@ -226,7 +250,7 @@ pub fn encode(m: &Move, f: &Frame) -> Result<usize, String> {
                 BREAK_PEACE => 3,
                 _ => 4,
             };
-            Ok(DIPLOMACY + 5 * (rel - 1) + j)
+            Ok(diplomacy_at(rel) + j)
         }
         RESEARCH => {
             want(false, false, true, false)?;
@@ -292,8 +316,9 @@ pub fn decode(slot: usize, f: &Frame) -> Option<[i32; 5]> {
             0 => Some([END_TURN, -1, -1, -1, -1]),
             1 => Some([END_MATCH, -1, -1, -1, -1]),
             2 => Some([RESIGN, -1, -1, -1, -1]),
-            s if (DIPLOMACY..DIPLOMACY + 15).contains(&s) => {
-                let (rel, j) = ((s - DIPLOMACY) / 5 + 1, (s - DIPLOMACY) % 5);
+            s if s >= RESEARCH_AT => Some([RESEARCH, -1, -1, (s - RESEARCH_AT) as i32, -1]),
+            s => {
+                let (rel, j) = diplomacy_of(s)?;
                 if rel as i32 >= f.seats {
                     return None;
                 }
@@ -307,8 +332,6 @@ pub fn decode(slot: usize, f: &Frame) -> Option<[i32; 5]> {
                 };
                 Some([kind, -1, -1, option, opponent])
             }
-            s if s >= RESEARCH_AT => Some([RESEARCH, -1, -1, (s - RESEARCH_AT) as i32, -1]),
-            _ => None,
         };
     }
     if slot < b[2] {
@@ -406,7 +429,7 @@ mod tests {
 
     fn frames() -> impl Iterator<Item = Frame> {
         [8, 11, 12, 13, 14, 15, 16].into_iter().flat_map(|side| {
-            (2..=4)
+            (2..=6)
                 .flat_map(move |seats| (1..=seats).map(move |mover| Frame { side, mover, seats }))
         })
     }
@@ -492,12 +515,12 @@ mod tests {
         let mut words = Vec::new();
         let row = [6, 0, 1, -1, -1, 0];
         assert!(mask(&[row, row], &f, &mut words).is_err());
-        // no table for a frame outside the layout: a fifth seat would run into Research
+        // no table for a frame outside the layout: a seventh seat would run into the first
         for bad in [
             Frame {
                 side: 11,
                 mover: 1,
-                seats: 5,
+                seats: 7,
             },
             Frame {
                 side: 11,
@@ -535,5 +558,27 @@ mod tests {
             encode(&[30, -1, -1, -1, 3, -1], &f(4)),
             Ok(DIPLOMACY + 5 * 2 + 4)
         );
+    }
+
+    /// The fourth and fifth seats after the mover take slots 3 to 12, which no game of up to
+    /// four seats uses; the first three stay on theirs.
+    #[test]
+    fn far_seats_use_the_reserved_slots() {
+        let f = Frame {
+            side: 11,
+            mover: 2,
+            seats: 6,
+        };
+        let at = |opponent, kind, option| encode(&[kind, -1, -1, option, opponent, -1], &f);
+        assert_eq!(at(3, 27, -1), Ok(14));
+        assert_eq!(at(5, 30, -1), Ok(28));
+        assert_eq!(at(6, 27, -1), Ok(3));
+        assert_eq!(at(6, 28, 1), Ok(5));
+        assert_eq!(at(1, 27, -1), Ok(8));
+        assert_eq!(at(1, 30, -1), Ok(12));
+        assert_eq!(describe(Channel::Global(12)), "Embassy seat +5");
+        assert_eq!(describe(Channel::Global(13)), "global reserved 13");
+        let four = Frame { seats: 4, ..f };
+        assert!((3..14).all(|slot| decode(slot, &four).is_none()));
     }
 }

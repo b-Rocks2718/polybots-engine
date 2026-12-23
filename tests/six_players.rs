@@ -1,15 +1,15 @@
 //! Games of five and six seats: map generation on every preset and size, play to the end, the
 //! ranking of many eliminated seats and diplomacy among them.
 
-mod common;
+pub mod common;
 
 use common::*;
 use engine_fast::menu;
+use engine_fast::queries;
 use engine_fast::reset::{reset, Config};
 use engine_fast::state::{Game, Xy, PEACE};
 use engine_fast::tables::Tables;
 use engine_fast::view::{self, View};
-use engine_fast::{queries, turns};
 
 const CATALOG: &str = include_str!("../rules/rules-124.json");
 /// the special tribes among them
@@ -32,7 +32,7 @@ fn distance(a: Xy, b: Xy) -> i32 {
 }
 
 #[test]
-fn maps_of_five_and_six_seats_are_complete() {
+pub fn maps_of_five_and_six_seats_are_complete() {
     let t = Tables::compile(CATALOG).unwrap();
     let mut made = 0;
     for seats in [5, 6] {
@@ -69,7 +69,7 @@ const MIGHT: i32 = 4;
 /// Random legal play to the decision limit or the end: every position has a view, a menu and a
 /// scoreboard of every seat, and an exported state comes back the same.
 #[test]
-fn five_and_six_seats_play_on() {
+pub fn five_and_six_seats_play_on() {
     let t = Tables::compile(CATALOG).unwrap();
     let mut random = 1u64;
     let mut next = |n: usize| {
@@ -118,7 +118,7 @@ fn five_and_six_seats_play_on() {
 /// Five and six seats eliminated one after another by one of them, down to the last: four and
 /// five eliminated players are ranked, and the conqueror wins.
 #[test]
-fn one_seat_eliminates_all_the_others() {
+pub fn one_seat_eliminates_all_the_others() {
     let t = Tables::compile(CATALOG).unwrap();
     for seats in [5, 6] {
         for mode in [DOMINATION, MIGHT] {
@@ -144,7 +144,7 @@ fn one_seat_eliminates_all_the_others() {
 /// The ranking itself with every seat of six eliminated: the last to go ranks first, whatever
 /// the order, a resignation counting from when it was made.
 #[test]
-fn six_eliminated_seats_rank_by_the_latest() {
+pub fn six_eliminated_seats_rank_by_the_latest() {
     let t = Tables::compile(CATALOG).unwrap();
     let start = reset(&config(6, 16, 2, MIGHT, 3), CATALOG, &t).unwrap();
     for shift in 0..6 {
@@ -154,17 +154,17 @@ fn six_eliminated_seats_rank_by_the_latest() {
             g.players[k].wiped_at_command = [30, 10, 50, 20, 60, 40][(k + shift) % 6];
         }
         let last = (0..6).find(|k| (k + shift) % 6 == 4).unwrap();
-        assert_eq!(turns::winner(&mut g).unwrap().0, last as i32 + 1);
+        assert_eq!(rank(&mut g, &t).0, last as i32 + 1);
         let resigned = (last + 1) % 6;
         g.players[resigned].resigned_at_command = 70;
-        assert_eq!(turns::winner(&mut g).unwrap().0, resigned as i32 + 1);
+        assert_eq!(rank(&mut g, &t).0, resigned as i32 + 1);
     }
 }
 
 /// Six seats that all know each other hold a relation with, and may have a request from, each
 /// of the others; every pair can make peace.
 #[test]
-fn every_pair_of_six_seats_makes_peace() {
+pub fn every_pair_of_six_seats_makes_peace() {
     let t = Tables::compile(CATALOG).unwrap();
     let mut g = reset(&config(6, 16, 2, MIGHT, 3), CATALOG, &t).unwrap();
     meet_all(&mut g, &t);

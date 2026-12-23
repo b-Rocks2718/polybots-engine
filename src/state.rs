@@ -697,6 +697,22 @@ impl Game {
             .unwrap_or(0) as i32
     }
 
+    /// Put the game's seats on `teams` (one id per seat, as `check_teams` wants them), or on none:
+    /// for a position built or loaded without them. Everything else stays as it is.
+    pub fn set_teams(&mut self, teams: Option<&[i32]>) -> Result<(), String> {
+        let given = teams.map_or(Value::Null, Value::from);
+        let seats = teams_of(&given, &self.players)?;
+        let fixed = Arc::make_mut(&mut self.fixed);
+        fixed.teams = seats;
+        if let Some(config) = fixed.rest.get_mut("config").and_then(Value::as_object_mut) {
+            match given {
+                Value::Null => config.remove("teams"),
+                given => config.insert("teams".into(), given),
+            };
+        }
+        Ok(())
+    }
+
     /// Whether two seats share a team. Without, every seat plays for itself.
     pub fn teams_in_use(&self) -> bool {
         let teams = &self.fixed.teams;

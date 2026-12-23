@@ -159,6 +159,10 @@ pub fn city_score_plane(g: &Game, t: &Tables, viewer: i32) -> Vec<i32> {
 /// the seats that explored each in order (0 past the end); and per row of `players` (the
 /// viewer, then the players it has met) the embassy levels both ways. A row past the list's
 /// end is -1 throughout.
+///
+/// This is the row of a batch with room for four seats, the default; `progression_len` gives
+/// the length for more, where a lighthouse row has an `explorer_k` for each seat and Nature
+/// and there is an embassy row per seat. The other blocks stay where they are.
 pub const PROGRESSION: [(&str, usize, &[&str]); 7] = [
     ("units_lost", 1, &["units_lost"]),
     ("start_tile", 1, &["start_tile"]),
@@ -184,8 +188,13 @@ pub const PROGRESSION: [(&str, usize, &[&str]); 7] = [
 pub const MONUMENTS: usize = 8;
 pub const TASKS: usize = 10;
 pub const LIGHTHOUSES: usize = 4;
-/// int32 entries in one `progression` row
-pub const PROGRESSION_LEN: usize = 3 + MONUMENTS + TASKS * 3 + LIGHTHOUSES * 6 + VIEW_SEATS * 2;
+/// int32 entries in one `progression` row of a batch with room for `VIEW_SEATS` seats
+pub const PROGRESSION_LEN: usize = progression_len(VIEW_SEATS);
+
+/// int32 entries in one `progression` row of a batch with room for `seats` seats.
+pub const fn progression_len(seats: usize) -> usize {
+    3 + MONUMENTS + TASKS * 3 + LIGHTHOUSES * (2 + seats) + seats * 2
+}
 
 /// The embassy level `of` keeps in its relation record of `other` (0 without one).
 fn embassy(g: &Game, of: i32, other: i32) -> i32 {
@@ -194,14 +203,16 @@ fn embassy(g: &Game, of: i32, other: i32) -> i32 {
         .map_or(0, |r| r.embassy_level)
 }
 
-/// `v`, the view of `g` for its viewer, laid out as one `progression` row. Refuses a view
-/// larger than the row.
+/// `v`, the view of `g` for its viewer, laid out as one `progression` row for as many seats as
+/// `out` has room for (`progression_len`). Refuses a view larger than the row.
 pub fn progression_row(g: &Game, v: &View, out: &mut [i32]) -> Result<(), String> {
-    if out.len() != PROGRESSION_LEN
-        || v.monuments.len() > MONUMENTS
+    let seats = ROOM.into_iter().find(|&s| progression_len(s) == out.len());
+    let seats = seats.ok_or("a progression row of no known length")?;
+    if v.monuments.len() > MONUMENTS
         || v.tasks.len() > TASKS
         || v.lighthouses.len() > LIGHTHOUSES
-        || v.players.len() > VIEW_SEATS
+        || v.players.len() > seats
+        || (v.lighthouses.iter()).any(|l| l.explorers.iter().skip(seats + 1).any(|&e| e != 0))
     {
         return Err("a view larger than its progression row".into());
     }
@@ -222,8 +233,8 @@ pub fn progression_row(g: &Game, v: &View, out: &mut [i32]) -> Result<(), String
             task.counter,
         ]);
     }
-    let (lighthouses, embassies) = rest.split_at_mut(LIGHTHOUSES * 6);
-    for (row, l) in lighthouses.chunks_mut(6).zip(&v.lighthouses) {
+    let (lighthouses, embassies) = rest.split_at_mut(LIGHTHOUSES * (2 + seats));
+    for (row, l) in lighthouses.chunks_mut(2 + seats).zip(&v.lighthouses) {
         row[0] = i32::from(l.tile);
         for (slot, &e) in row[1..].iter_mut().zip(&l.explorers) {
             *slot = i32::from(e);
@@ -249,24 +260,31 @@ pub fn other_view(g: &Game, t: &Tables) -> Result<Option<View>, String> {
 }
 
 /// The fields of a view's scalar row and of each player row, as the Python package's `views`
-/// hands them out, and how many player rows there are: the viewer, then up to three it has met.
+/// hands them out, and how many player rows there are in a batch made without `max_seats`: the
+/// viewer, then up to three it has met.
 pub const SCALAR_FIELDS: [&str; 3] = ["viewer", "turn", "stars"];
 pub const PLAYER_FIELDS: [&str; 4] = ["seat", "tribe", "relation", "score"];
 pub const SCOREBOARD_FIELDS: [&str; 2] = ["seat", "score"];
 pub const VIEW_SEATS: usize = 4;
+/// The `max_seats` a batch can be made with: rows for four seats, five or six.
+pub const ROOM: std::ops::RangeInclusive<usize> = VIEW_SEATS..=engine_fast::inline::MAX_SEATS;
 /// int64 entries in one `scoreboard` row (`VIEW_SEATS` rows of `SCOREBOARD_FIELDS`)
 pub const SCOREBOARD_LEN: usize = VIEW_SEATS * SCOREBOARD_FIELDS.len();
 
+/// The seats rows of `fields` in a buffer of `len` are for, if a batch can be made for as many.
+fn rows_of(len: usize, fields: usize) -> Option<usize> {
+    ROOM.into_iter().find(|s| s * fields == len)
+}
+
 /// Every non-Nature player's `(seat, score)` laid out in fixed-size rows (`VIEW_SEATS` rows of
-/// `SCOREBOARD_FIELDS`), viewer first then remaining players in ascending seat order, -1 past the
-/// end. Refuses a game with more non-Nature seats than `VIEW_SEATS`.
+/// `SCOREBOARD_FIELDS`, or five or six), viewer first then remaining players in ascending seat
+/// order, -1 past the end. Refuses a game with more non-Nature seats than there are rows.
 pub fn scoreboard_row(g: &Game, viewer: i32, out: &mut [i64]) -> Result<(), String> {
-    if out.len() != SCOREBOARD_LEN {
-        return Err("scoreboard row buffer has wrong length".into());
-    }
-    let mut entries = Vec::with_capacity(VIEW_SEATS);
+    let seats = rows_of(out.len(), SCOREBOARD_FIELDS.len())
+        .ok_or("scoreboard row buffer has wrong length")?;
+    let mut entries = Vec::with_capacity(seats);
     queries::scoreboard(g, viewer, &mut entries)?;
-    if entries.len() > VIEW_SEATS {
+    if entries.len() > seats {
         return Err("a scoreboard larger than its rows".into());
     }
     out.fill(-1);
@@ -277,7 +295,7 @@ pub fn scoreboard_row(g: &Game, viewer: i32, out: &mut [i64]) -> Result<(), Stri
 }
 
 /// Lay `v` out in fixed-size rows, -1 where unused: `tiles` its planes (`v.tiles` exactly),
-/// `scalars` the `SCALAR_FIELDS`, `players` `VIEW_SEATS` rows of `PLAYER_FIELDS`, `tech` its
+/// `scalars` the `SCALAR_FIELDS`, `players` four to six rows of `PLAYER_FIELDS`, `tech` its
 /// technologies in ascending order. Refuses a view larger than the rows.
 pub fn view_rows(
     v: &View,
@@ -288,8 +306,7 @@ pub fn view_rows(
 ) -> Result<(), String> {
     if v.tiles.len() != tiles.len()
         || scalars.len() != SCALAR_FIELDS.len()
-        || players.len() != VIEW_SEATS * PLAYER_FIELDS.len()
-        || v.players.len() > VIEW_SEATS
+        || rows_of(players.len(), PLAYER_FIELDS.len()).is_none_or(|s| v.players.len() > s)
         || v.tech.len() > tech.len()
     {
         return Err("a view larger than its rows".into());
@@ -367,7 +384,7 @@ impl Batch {
         let (Some((g, _)), Some(v)) = (self.playing(slot), self.view(slot)) else {
             return Ok(None);
         };
-        let mut out = vec![0; PROGRESSION_LEN];
+        let mut out = vec![0; progression_len(self.max_seats)];
         progression_row(g, v, &mut out)?;
         Ok(Some(out))
     }
@@ -379,7 +396,7 @@ impl Batch {
         let Some((g, mover)) = self.playing(slot) else {
             return Ok(None);
         };
-        let mut out = vec![0; SCOREBOARD_LEN];
+        let mut out = vec![0; self.max_seats * SCOREBOARD_FIELDS.len()];
         scoreboard_row(g, mover, &mut out)?;
         Ok(Some(out))
     }

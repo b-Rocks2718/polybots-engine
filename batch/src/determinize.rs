@@ -25,7 +25,8 @@ use engine_fast::tables::{ImprovementData, Tables};
 use engine_fast::view::{self, View, TILE_PLANES};
 use serde_json::json;
 
-use crate::outputs::{PLAYER_FIELDS, PROGRESSION_LEN, SCALAR_FIELDS};
+use crate::outputs::{progression_len, LIGHTHOUSES, PLAYER_FIELDS, ROOM, SCALAR_FIELDS};
+use engine_fast::inline::{seats_admitted, Seats, MAX_SEATS};
 
 const _: () = assert!(TILE_PLANES.len() == 29);
 
@@ -140,7 +141,7 @@ pub struct PublicViewSpec<'a> {
     pub height: i32,
     pub map_type: i32,
     pub mode: i32,
-    /// 1-based viewer seat id (1..=4).
+    /// 1-based viewer seat id (1..=6).
     pub seat: i32,
     /// Flattened `[TILE_PLANES.len(), width * height]` plane-major int16 tile planes.
     pub tiles: &'a [i16],
@@ -159,8 +160,8 @@ pub struct PublicViewSpec<'a> {
     pub city_siege: Option<&'a [i16]>,
     pub border_edges: Option<&'a [i16]>,
     pub hidden_enemy_nearby: Option<&'a [i16]>,
-    /// Optional `progression` row (len `PROGRESSION_LEN`) for monuments, tasks, lighthouses, and
-    /// embassies.
+    /// Optional `progression` row (len `outputs::progression_len` of 4, 5 or 6 seats) for
+    /// monuments, tasks, lighthouses, and embassies.
     pub progression: Option<&'a [i32]>,
     /// Optional explicit pending choice trigger (overrides `scalars[3..]` when `Some`).
     /// `pending_kind`: 1 = city level-up (`pending_tile` = city tile index),
@@ -173,7 +174,7 @@ pub struct PublicViewSpec<'a> {
     pub peace_offers: &'a [i32],
 }
 
-/// Belief-sampled hidden world arrays for `build_game_from_view` (2–4 players, naval & invisible
+/// Belief-sampled hidden world arrays for `build_game_from_view` (2–6 players, naval & invisible
 /// units, and optional custom opponent explored masks).
 pub struct WorldBeliefSpec<'a> {
     /// Per-tile unexplored belief arrays (each length `width * height`).
@@ -190,7 +191,7 @@ pub struct WorldBeliefSpec<'a> {
     pub hidden_unit_kind: Option<&'a [i16]>,
     pub hidden_unit_owner: Option<&'a [i16]>,
     pub hidden_unit_health: Option<&'a [i16]>,
-    /// 1-based opponent seat IDs (1..=3 distinct opponents, none equal to viewer `seat`).
+    /// 1-based opponent seat IDs (1..=5 distinct opponents, none equal to viewer `seat`).
     pub opp_seats: &'a [i32],
     /// Tribe ID per opponent (len `opp_seats.len()`). Met opponents always use their public tribe
     /// from `pub_view.players`; unmet opponents with invalid/`<= 0` tribe default to Imperius `7`.
@@ -954,8 +955,8 @@ fn build_fixed(
     if ![PERFECTION, DOMINATION, GLORY, MIGHT].contains(&mode) {
         return Err(format!("game mode {mode} outside scope (expected 1..=4)"));
     }
-    if !(2..=4).contains(&seats) {
-        return Err(format!("seat count {seats} outside 2..=4"));
+    if !seats_admitted(seats) {
+        return Err(format!("seat count {seats} outside 2..={MAX_SEATS}"));
     }
     let checkpoint = json!({
         "schema": "engine-fast-v1",
@@ -1855,6 +1856,7 @@ pub fn determinize_game(
         }
     }
 
+    g.set_teams(engine_fast::from_view::teams(src).as_deref())?;
     settle_fungi(&mut g, tables, Some(seat));
     g.tiles.forget_kept();
     Ok(g)
@@ -1935,13 +1937,17 @@ pub fn build_game_from_view_with_limit(
     check_opt_plane("city_siege", pub_view.city_siege)?;
     check_opt_plane("border_edges", pub_view.border_edges)?;
     check_opt_plane("hidden_enemy_nearby", pub_view.hidden_enemy_nearby)?;
+    // (the seats the progression row has room for, which its layout follows)
+    let mut prog_seats = 0;
     if let Some(prog) = pub_view.progression {
-        if prog.len() != PROGRESSION_LEN {
-            return Err(format!(
-                "progression length mismatch (got {}, expected {PROGRESSION_LEN})",
-                prog.len()
-            ));
-        }
+        let fits = ROOM.into_iter().find(|&s| progression_len(s) == prog.len());
+        prog_seats = fits.ok_or_else(|| {
+            format!(
+                "progression length mismatch (got {}, expected {:?} for {ROOM:?} seats)",
+                prog.len(),
+                ROOM.map(progression_len).collect::<Vec<_>>()
+            )
+        })?;
     }
 
     if belief.terrain.len() != n
@@ -1960,8 +1966,9 @@ pub fn build_game_from_view_with_limit(
     check_opt_plane("hidden_unit_health", belief.hidden_unit_health)?;
 
     let seat = pub_view.seat;
-    if !(1..=4).contains(&seat) {
-        return Err(format!("viewer seat {seat} out of range 1..=4"));
+    let seat_ids = 1..=MAX_SEATS as i32;
+    if !seat_ids.contains(&seat) {
+        return Err(format!("viewer seat {seat} out of range {seat_ids:?}"));
     }
     if pub_view.scalars[0] > 0 && pub_view.scalars[0] != seat {
         return Err(format!(
@@ -1971,13 +1978,13 @@ pub fn build_game_from_view_with_limit(
     }
 
     let num_opps = belief.opp_seats.len();
-    if !(1..=3).contains(&num_opps) {
+    if !seats_admitted(num_opps + 1) {
         return Err(format!(
-            "opp_seats count {num_opps} out of range 1..=3 (2–4 player games)"
+            "opp_seats count {num_opps} out of range 1..=5 (2–6 player games)"
         ));
     }
     for (idx, &oid) in belief.opp_seats.iter().enumerate() {
-        if !(1..=4).contains(&oid) || oid == seat {
+        if !seat_ids.contains(&oid) || oid == seat {
             return Err(format!("invalid opponent seat {oid} for viewer {seat}"));
         }
         if belief.opp_seats[..idx].contains(&oid) {
@@ -2345,7 +2352,7 @@ pub fn build_game_from_view_with_limit(
                 continue;
             }
             let own = tiles[i].owner;
-            if own <= 0 || own == NATURE || own > 4 {
+            if own <= 0 || own == NATURE || own > MAX_SEATS as i32 {
                 continue;
             }
             let c = tiles[i].coordinates;
@@ -2869,15 +2876,14 @@ pub fn build_game_from_view_with_limit(
     // -------------------------------------------------------------------------
     let mut recorded_lighthouses: Vec<usize> = Vec::new();
     if let Some(prog) = pub_view.progression {
-        let lighthouses = &prog[3 + 8 + 10 * 3..3 + 8 + 10 * 3 + 4 * 6];
-        for row in lighthouses.as_chunks::<6>().0 {
+        for row in prog[41..].chunks(2 + prog_seats).take(LIGHTHOUSES) {
             let ti = row[0];
             if ti < 0 || (ti as usize) >= n {
                 continue;
             }
             let ti = ti as usize;
-            let mut ordered: Inline<i32, 5> = Inline::new();
-            for &e in &row[1..6] {
+            let mut ordered: Seats<i32> = Inline::new();
+            for &e in &row[1..] {
                 if e > 0 && valid_seat_id(e) && !ordered.contains(&e) {
                     let _ = ordered.try_push(e);
                 }
@@ -2936,7 +2942,7 @@ pub fn build_game_from_view_with_limit(
     // -------------------------------------------------------------------------
     // 7. Build Player structs in canonical ascending seat order + Nature (255)
     // -------------------------------------------------------------------------
-    let mut embassies_by_row: [(i32, i32); 4] = [(0, 0); 4];
+    let mut embassies_by_row = [(0, 0); MAX_SEATS];
     if let Some(prog) = pub_view.progression {
         if prog[0] >= 0 {
             seat_player.casualties = prog[0];
@@ -2982,18 +2988,15 @@ pub fn build_game_from_view_with_limit(
             }
             let _ = seat_player.action.tasks.try_push(task);
         }
-        for (idx, row) in prog[65..73].as_chunks::<2>().0.iter().enumerate() {
+        let embassies = &prog[prog.len() - 2 * prog_seats..];
+        for (idx, row) in embassies.as_chunks::<2>().0.iter().enumerate() {
             embassies_by_row[idx] = (row[0].max(0), row[1].max(0));
         }
     }
 
     for m in &met_opps {
         let _ = seat_player.known_players.try_push(m.seat);
-        let embassy_theirs = if m.row_idx < 4 {
-            embassies_by_row[m.row_idx].0
-        } else {
-            0
-        };
+        let embassy_theirs = embassies_by_row.get(m.row_idx).map_or(0, |e| e.0);
         let _ = seat_player.relations.try_push((
             m.seat,
             relation_with_state(m.relation, embassy_theirs, current_turn),
@@ -3093,11 +3096,7 @@ pub fn build_game_from_view_with_limit(
         }
         if let Some(m) = met {
             let _ = p.known_players.try_push(seat);
-            let embassy_ours = if m.row_idx < 4 {
-                embassies_by_row[m.row_idx].1
-            } else {
-                0
-            };
+            let embassy_ours = embassies_by_row.get(m.row_idx).map_or(0, |e| e.1);
             let _ = p.relations.try_push((
                 seat,
                 relation_with_state(m.relation, embassy_ours, current_turn),
@@ -3217,6 +3216,7 @@ pub fn build_game_from_view_with_limit(
             players: vec![PlayerSide::default(); player_count],
         }),
     };
+    g.set_teams(None)?;
     settle_fungi(&mut g, tables, None);
     g.tiles.forget_kept();
     Ok(g)

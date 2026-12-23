@@ -6,6 +6,7 @@ use engine_fast::queries;
 use engine_fast::state::{Game, Xy};
 use engine_fast::step;
 use engine_fast::tables::Tables;
+use engine_fast::turns;
 
 const CAPTURE: i32 = 7;
 /// `Game::current_state` once the match has ended
@@ -15,8 +16,36 @@ pub fn mover(g: &Game) -> i32 {
     g.players[g.current_player_index as usize].action.id
 }
 
+/// What another port of the rules checks along the way (`gpu/tests/many_seats.rs` runs these
+/// tests again with its own set).
+#[derive(Clone, Copy)]
+pub struct Watch {
+    /// a move played: the game before it and after
+    pub played: fn(&Game, &Tables, &Cand, &Game),
+    /// a winner check: the game before it, the selected player and whether the game is complete
+    pub ranked: fn(&Game, &Tables, (i32, bool)),
+}
+
+thread_local! {
+    pub static WATCH: std::cell::Cell<Option<Watch>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn play(g: &mut Game, t: &Tables, c: &Cand) {
+    let watch = WATCH.get().map(|w| (w, g.clone()));
     step::step(g, t, &c.action).unwrap_or_else(|e| panic!("{c:?}: {e}"));
+    if let Some((w, before)) = watch {
+        (w.played)(&before, t, c, g);
+    }
+}
+
+/// `turns::winner`
+pub fn rank(g: &mut Game, t: &Tables) -> (i32, bool) {
+    let watch = WATCH.get().map(|w| (w, g.clone()));
+    let found = turns::winner(g).unwrap();
+    if let Some((w, before)) = watch {
+        (w.ranked)(&before, t, found);
+    }
+    found
 }
 
 /// The first legal move of a command kind.
@@ -46,9 +75,9 @@ pub fn turn_of(g: &mut Game, t: &Tables, id: i32) {
     panic!("seat {id} never moves");
 }
 
-/// `actor`, to move, takes the city at `at` with its own unit, set down there ready to act (what
-/// stood there is taken off): the capture itself is the engine's.
-pub fn seize(g: &mut Game, t: &Tables, actor: i32, at: Xy) {
+/// Set down a unit of `actor`, to move, on the city at `at`, ready to capture it (what stood
+/// there is taken off).
+pub fn poise(g: &mut Game, actor: i32, at: Xy) {
     assert_eq!(mover(g), actor);
     let node = (g.tiles.iter().filter_map(|x| x.unit))
         .find(|&n| g.units[n as usize].owner == actor)
@@ -64,6 +93,11 @@ pub fn seize(g: &mut Game, t: &Tables, actor: i32, at: Xy) {
     if !g.tiles[to].explorers.contains(&actor) {
         g.tile_mut(to).explorers.push(actor);
     }
+}
+
+/// `actor`, to move, takes the city at `at` (`poise`): the capture itself is the engine's.
+pub fn seize(g: &mut Game, t: &Tables, actor: i32, at: Xy) {
+    poise(g, actor, at);
     let c = offered(g, t, CAPTURE).expect("the city can be captured");
     play(g, t, &c);
 }

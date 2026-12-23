@@ -15,7 +15,7 @@ pub mod table;
 
 use engine_fast::from_view::{self, Extras, Fill, ViewConfig};
 use engine_fast::menu::{self, Cand};
-use engine_fast::reset::{self, Config};
+use engine_fast::reset::{self, Match};
 use engine_fast::state::Game;
 use engine_fast::tables::Tables;
 use engine_fast::view::{self, View};
@@ -137,8 +137,25 @@ pub struct Batch {
     catalog: String,
     tables: Tables,
     slots: Vec<Slot>,
+    /// the most seats a game here may have, for which the per-seat outputs have rows
+    max_seats: usize,
     /// None for one worker: the games are then played on the caller's thread
     pool: Option<rayon::ThreadPool>,
+}
+
+/// The seats of a game (its players without Nature).
+pub fn seats_of(g: &Game) -> usize {
+    g.players.iter().filter(|p| p.action.id != 255).count()
+}
+
+/// Refuses a game of more seats than the batch has room for.
+pub fn seats_fit(seats: usize, room: usize) -> Result<(), String> {
+    if seats > room {
+        return Err(format!(
+            "a game of {seats} seats in a batch with room for {room} (max_seats)"
+        ));
+    }
+    Ok(())
 }
 
 fn tile(width: i32, at: Option<engine_fast_frame::Xy>) -> i32 {
@@ -229,7 +246,24 @@ impl Slot {
 impl Batch {
     /// `games` empty slots played on `workers` threads (the caller's own for one or none), for
     /// the rules in `catalog_json`.
+    ///
+    /// Its games have two to four seats; `with_seats` makes room for more.
     pub fn new(catalog_json: &str, games: usize, workers: usize) -> Result<Batch, String> {
+        Batch::with_seats(catalog_json, games, workers, outputs::VIEW_SEATS)
+    }
+
+    /// `new`, for games of up to `max_seats` seats (4, 5 or 6): the outputs with a row per seat
+    /// have that many (`outputs::view_rows`, `outputs::scoreboard_row`,
+    /// `outputs::progression_len`). A game with more seats is refused.
+    pub fn with_seats(
+        catalog_json: &str,
+        games: usize,
+        workers: usize,
+        max_seats: usize,
+    ) -> Result<Batch, String> {
+        if !outputs::ROOM.contains(&max_seats) {
+            return Err(format!("max_seats is {max_seats}, not 4, 5 or 6"));
+        }
         let pool = if workers > 1 {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(workers);
             Some(pool.build().map_err(|e| e.to_string())?)
@@ -240,12 +274,18 @@ impl Batch {
             catalog: catalog_json.to_owned(),
             tables: Tables::compile(catalog_json)?,
             slots: (0..games).map(|_| Slot::default()).collect(),
+            max_seats,
             pool,
         })
     }
 
     pub fn len(&self) -> usize {
         self.slots.len()
+    }
+
+    /// The most seats a game of this batch may have.
+    pub fn max_seats(&self) -> usize {
+        self.max_seats
     }
 
     /// One past the largest technology id of the rules, which bounds a view's tech list.
@@ -258,22 +298,26 @@ impl Batch {
     }
 
     /// Start a new game in each named slot, replacing what was there. A slot may be named
-    /// once.
-    pub fn reset(&mut self, games: &[(usize, Config)]) -> Result<(), String> {
-        let mut starts: Vec<Option<&Config>> = vec![None; self.slots.len()];
-        for (slot, config) in games {
+    /// once. A game is a `Config`, or a `Match` to give its seats teams.
+    pub fn reset<M: Clone + Into<Match>>(&mut self, games: &[(usize, M)]) -> Result<(), String> {
+        let games: Vec<(usize, Match)> = (games.iter().cloned())
+            .map(|(slot, m)| (slot, m.into()))
+            .collect();
+        let mut starts: Vec<Option<&Match>> = vec![None; self.slots.len()];
+        for (slot, config) in &games {
             let start = starts.get_mut(*slot).ok_or("slot out of range")?;
             if start.replace(config).is_some() {
                 return Err(format!("slot {slot} named twice"));
             }
         }
-        let (t, catalog) = (&self.tables, self.catalog.as_str());
-        let start = |(slot, config): (&mut Slot, Option<&Config>)| {
+        let (t, catalog, room) = (&self.tables, self.catalog.as_str(), self.max_seats);
+        let start = |(slot, config): (&mut Slot, Option<&Match>)| {
             let Some(config) = config else { return };
             slot.guarded(|slot| {
                 // (before the reset: a refused reset leaves nothing of the previous game)
                 slot.game = None;
-                slot.game = Some(reset::reset(config, catalog, t)?);
+                seats_fit(config.config.tribes.len(), room)?;
+                slot.game = Some(reset::reset_match(config, catalog, t)?);
                 slot.reason.clear();
                 slot.refresh(t)
             });
@@ -360,6 +404,9 @@ impl Batch {
         if snap.rules != self.tables_digest() {
             return Err("a snapshot of a batch with other rules".into());
         }
+        if let Some(g) = snap.game() {
+            seats_fit(seats_of(g), self.max_seats)?;
+        }
         let s = self.slots.get_mut(slot).ok_or("slot out of range")?;
         *s = snap.slot.clone();
         Ok(())
@@ -383,8 +430,10 @@ impl Batch {
                 return Err("the state names other rules than the batch's".into());
             }
         }
+        let room = self.max_seats;
         let s = self.slots.get_mut(slot).ok_or("slot out of range")?;
         s.guarded(|s| {
+            seats_fit(seats_of(&game), room)?;
             s.game = Some(game);
             s.reason.clear();
             s.refresh(t)
@@ -421,8 +470,8 @@ impl Batch {
     }
 
     /// `load_view` into `dst` of what the player to move in `src` sees: `src`'s view, legal
-    /// rows and embassy rows, its game's conditions, and `fill` for the rest. `src` is not
-    /// changed; `dst` may be `src`.
+    /// rows and embassy rows, its game's conditions (its teams too, unless `fill` names some),
+    /// and `fill` for the rest. `src` is not changed; `dst` may be `src`.
     pub fn load_view_of(&mut self, dst: usize, src: usize, fill: &Fill) -> Result<(), String> {
         let s = self.slots.get(src).ok_or("slot out of range")?;
         let (Some(game), Status::Playing) = (s.game.as_ref(), s.status) else {
@@ -434,6 +483,17 @@ impl Batch {
         let extras = Extras {
             moves: Some(&s.moves),
             embassies: &embassies,
+        };
+        let told;
+        let fill = match from_view::teams(game) {
+            teams @ Some(_) if fill.teams.is_none() => {
+                told = Fill {
+                    teams,
+                    ..fill.clone()
+                };
+                &told
+            }
+            _ => fill,
         };
         let shadow = Game::from_view(view, &config, &extras, fill, &self.catalog, &self.tables)?;
         self.load_game(dst, shadow)
@@ -480,15 +540,29 @@ impl Batch {
         belief: &determinize::WorldBeliefSpec<'_>,
         action_limit: i32,
     ) -> Result<(), String> {
+        self.build_world_with_teams(dst, pub_view, belief, action_limit, None)
+    }
+
+    /// `build_world_from_view` of a team game: one team id per seat of the world, in ascending
+    /// seat order (`reset::Match::teams`), which its players are told.
+    pub fn build_world_with_teams(
+        &mut self,
+        dst: usize,
+        pub_view: &determinize::PublicViewSpec<'_>,
+        belief: &determinize::WorldBeliefSpec<'_>,
+        action_limit: i32,
+        teams: Option<&[i32]>,
+    ) -> Result<(), String> {
         if dst >= self.slots.len() {
             return Err("dst slot out of range".into());
         }
-        let built = determinize::build_game_from_view_with_limit(
+        let mut built = determinize::build_game_from_view_with_limit(
             &self.tables,
             pub_view,
             belief,
             action_limit,
         )?;
+        built.set_teams(teams)?;
         self.load_game(dst, built)
     }
 
@@ -546,6 +620,42 @@ impl Batch {
     /// The winner's player id once the slot has ended, else 0.
     pub fn winner(&self, slot: usize) -> i32 {
         self.slots[slot].winner
+    }
+
+    /// The team that has won, once the slot has ended: `winner`'s (without teams each seat is
+    /// its own, the seat's id less one). None otherwise.
+    pub fn winning_team(&self, slot: usize) -> Option<u8> {
+        let s = &self.slots[slot];
+        let g = s.game.as_ref().filter(|_| s.status == Status::Ended)?;
+        g.team_of(s.winner)
+    }
+
+    /// The winning team's seats still alive at the end, in seat order: `winner` alone in a game
+    /// without teams. Empty unless the slot has ended.
+    pub fn winning_seats(&self, slot: usize) -> Vec<i32> {
+        let s = &self.slots[slot];
+        let (Some(team), Some(g)) = (self.winning_team(slot), s.game.as_ref()) else {
+            return Vec::new();
+        };
+        let mut seats = g.living_of(team).map_or(Vec::new(), |l| l.to_vec());
+        // (the winner of a game ended with nobody of its team alive is its winner still)
+        if !seats.contains(&s.winner) {
+            seats.push(s.winner);
+            seats.sort_unstable();
+        }
+        seats
+    }
+
+    /// Each seat's team in the game the slot holds, in seat order: the ids it was started with,
+    /// or seat `k + 1` on team `k`. Empty without a game.
+    pub fn team_ids(&self, slot: usize) -> Vec<u8> {
+        let Some(g) = &self.slots[slot].game else {
+            return Vec::new();
+        };
+        let teams = g.players.iter().zip(&g.fixed.teams);
+        (teams.filter(|(p, _)| p.action.id != 255))
+            .map(|(_, &team)| team)
+            .collect()
     }
 
     /// The legal moves of a playing slot, sorted (empty otherwise).

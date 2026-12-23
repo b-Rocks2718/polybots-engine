@@ -6,7 +6,8 @@
 //!
 //!     table_check GAMES DECISIONS OUT.json [WORKERS]
 //!
-//! Plays GAMES games for each board side (8, 11, 14, 16) and seat count (2 to 4), with every
+//! Plays GAMES games for each board side (8, 11, 14, 16) and seat count (2 to 6; 2 to 4 on
+//! side 8, which has no room for more), with every
 //! tribe in turn (the special tribes included), DECISIONS decisions at most each, by seeded
 //! random play: no Resign except one time in 2 000, EndTurn one time in eight. Exits 1 on
 //! the first failed check, with its game and decision.
@@ -54,7 +55,7 @@ fn choose(seed: u64, decision: u64, moves: &[[i32; 6]]) -> usize {
 /// the rule data has.
 fn expected(t: &Tables) -> BTreeSet<Channel> {
     let mut out = BTreeSet::new();
-    for s in [0, 1, 2].into_iter().chain(14..29) {
+    for s in (0..13).chain(14..29) {
         out.insert(Channel::Global(s));
     }
     for id in 0..64 {
@@ -110,7 +111,7 @@ fn main() {
     let t = Tables::compile(CATALOG).unwrap();
     let mut configs = Vec::new();
     for side in [8, 11, 14, 16] {
-        for seats in 2..=4usize {
+        for seats in 2..=if side == 8 { 4 } else { 6usize } {
             for k in 0..games {
                 let first = (configs.len() + k) % TRIBES.len();
                 configs.push(Config {
@@ -128,7 +129,7 @@ fn main() {
         }
     }
     let n = configs.len();
-    let mut b = Batch::new(CATALOG, n, workers).unwrap();
+    let mut b = Batch::with_seats(CATALOG, n, workers, 6).unwrap();
     b.reset(&configs.iter().cloned().enumerate().collect::<Vec<_>>())
         .unwrap();
     let mut per_board: BTreeMap<(i32, usize), u64> = BTreeMap::new();

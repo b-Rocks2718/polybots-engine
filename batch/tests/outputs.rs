@@ -79,7 +79,8 @@ fn progression_again(g: &Game, t: &Tables, viewer: i32) -> Vec<i32> {
     pad(&mut out, 10, 3, v.tasks.len());
     for l in &v.lighthouses {
         out.push(i32::from(l.tile));
-        out.extend(l.explorers.iter().map(|&e| i32::from(e)));
+        // (a row for four seats and Nature)
+        out.extend(l.explorers.iter().take(5).map(|&e| i32::from(e)));
     }
     pad(&mut out, 4, 6, v.lighthouses.len());
     let level = |p: &engine_fast::state::Player, other: i32| {

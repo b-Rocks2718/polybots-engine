@@ -81,7 +81,7 @@ fn extract_public(batch: &Batch, slot: usize) -> ExtractedPublic {
     let n = (v.width as usize) * (v.height as usize);
     let mut tiles = vec![UNKNOWN; TILE_PLANES.len() * n];
     let mut scalars = vec![-1i32; SCALAR_FIELDS.len()];
-    let mut players = vec![-1i64; VIEW_SEATS * PLAYER_FIELDS.len()];
+    let mut players = vec![-1i64; batch.max_seats() * PLAYER_FIELDS.len()];
     let mut tech = vec![UNKNOWN; batch.tech_ids()];
     view_rows(v, &mut tiles, &mut scalars, &mut players, &mut tech).unwrap();
 
@@ -269,16 +269,18 @@ fn has_fog_border_zoc_enemy(batch: &Batch, slot: usize, seat: i32) -> bool {
     false
 }
 
-/// Round-trip fidelity: play real games (2p Dryland, 2p Lakes, 4p Lakes), extract ONLY public
+/// Round-trip fidelity: play real games (2p Dryland, 2p Lakes, 4p to 6p Lakes), extract ONLY public
 /// `views()` + optional public outputs, call `build_world_from_view` in an independent `Batch`,
 /// and verify own public views (`tiles`, `scalars`, `players`, `tech`), optional outputs, and
 /// legal own-seat `moves()` match the real game.
 #[test]
-fn round_trip_fidelity_dryland_lakes_2p_4p() {
+fn round_trip_fidelity_dryland_lakes_2p_to_6p() {
     let cases = [
         ("2p_dryland", 11, 1, vec![7, 4], 101),
         ("2p_lakes", 11, 2, vec![8, 10], 202),
         ("4p_lakes", 14, 2, vec![7, 4, 8, 15], 303),
+        ("5p_lakes", 14, 2, vec![7, 4, 8, 15, 2], 404),
+        ("6p_dryland", 11, 1, vec![7, 4, 8, 15, 2, 9], 505),
     ];
 
     let mut checked_decisions = 0usize;
@@ -287,8 +289,9 @@ fn round_trip_fidelity_dryland_lakes_2p_4p() {
 
     for (label, size, map_type, tribes, seed) in cases {
         let total_seats = tribes.len() as i32;
-        let mut real = Batch::new(CATALOG, 1, 1).unwrap();
-        let mut rebuilt = Batch::new(CATALOG, 1, 1).unwrap();
+        let room = tribes.len().max(4);
+        let mut real = Batch::with_seats(CATALOG, 1, 1, room).unwrap();
+        let mut rebuilt = Batch::with_seats(CATALOG, 1, 1, room).unwrap();
         let cfg = Config {
             rules: 124,
             seed,

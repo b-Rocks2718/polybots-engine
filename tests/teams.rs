@@ -2,14 +2,13 @@
 //! at once with one left (its teammates all alive), and where capitals win, as soon as one team
 //! holds them all between its seats.
 
-mod common;
+pub mod common;
 
 use common::*;
 use engine_fast::menu;
 use engine_fast::reset::{reset, reset_match, Config, Match};
 use engine_fast::state::{check_teams, Game, PEACE};
 use engine_fast::tables::Tables;
-use engine_fast::turns;
 use serde_json::json;
 
 const CATALOG: &str = include_str!("../rules/rules-124.json");
@@ -45,7 +44,7 @@ fn playing(g: &Game) {
 /// Two against two, every mode: with one enemy gone the game goes on; with both gone it ends
 /// at that capture, both victors alive.
 #[test]
-fn two_against_two_ends_with_the_last_enemy() {
+pub fn two_against_two_ends_with_the_last_enemy() {
     let t = Tables::compile(CATALOG).unwrap();
     for mode in [PERFECTION, DOMINATION, GLORY, MIGHT] {
         for teams in [[0, 0, 1, 1], [0, 1, 0, 1], [3, 1, 1, 3]] {
@@ -72,7 +71,7 @@ fn two_against_two_ends_with_the_last_enemy() {
 
 /// Three teams of two: two teams left are a game still.
 #[test]
-fn three_teams_of_two_play_until_one_is_left() {
+pub fn three_teams_of_two_play_until_one_is_left() {
     let t = Tables::compile(CATALOG).unwrap();
     for mode in [DOMINATION, MIGHT] {
         let mut g = game(&[0, 0, 1, 1, 2, 2], mode, &t);
@@ -90,7 +89,7 @@ fn three_teams_of_two_play_until_one_is_left() {
 
 /// A winning team's fallen seat is not among its survivors, and cannot be the winner.
 #[test]
-fn a_fallen_teammate_does_not_win() {
+pub fn a_fallen_teammate_does_not_win() {
     let t = Tables::compile(CATALOG).unwrap();
     let mut g = game(&[0, 0, 1, 1], DOMINATION, &t);
     take_capital(&mut g, &t, 3, 1);
@@ -124,7 +123,7 @@ fn second_city(g: &mut Game, id: i32) {
 /// enemies still alive elsewhere. In Domination the same position goes on; so does it in Might
 /// without teams, where one seat has to hold them all.
 #[test]
-fn a_team_wins_might_with_the_capitals_between_its_seats() {
+pub fn a_team_wins_might_with_the_capitals_between_its_seats() {
     let t = Tables::compile(CATALOG).unwrap();
     let play_out = |g: &mut Game| {
         second_city(g, 3);
@@ -154,7 +153,7 @@ fn a_team_wins_might_with_the_capitals_between_its_seats() {
 /// Three teams of two in Might: all six capitals in one team's hands, its own two included; a
 /// capital a third team still holds keeps the game going.
 #[test]
-fn a_team_of_three_needs_all_six_capitals() {
+pub fn a_team_of_three_needs_all_six_capitals() {
     let t = Tables::compile(CATALOG).unwrap();
     let mut g = game(&[0, 1, 2, 0, 1, 2], MIGHT, &t);
     for id in [2, 3, 5, 6] {
@@ -173,7 +172,7 @@ fn a_team_of_three_needs_all_six_capitals() {
 /// Teams are no rule of diplomacy or combat: teammates start as neutrals who may attack each
 /// other, and make peace by asking, as any two seats do.
 #[test]
-fn teammates_make_peace_by_treaty() {
+pub fn teammates_make_peace_by_treaty() {
     let t = Tables::compile(CATALOG).unwrap();
     let mut g = game(&[0, 0, 1, 1], MIGHT, &t);
     meet_all(&mut g, &t);
@@ -203,7 +202,7 @@ fn teammates_make_peace_by_treaty() {
 /// The same game with and without teams, move for move, in positions no team has won: equal
 /// states but for the teams themselves. One team per seat is no teams at all, to the end.
 #[test]
-fn teams_change_nothing_but_the_winner() {
+pub fn teams_change_nothing_but_the_winner() {
     let t = Tables::compile(CATALOG).unwrap();
     let without = |g: &Game| {
         let mut s = g.export();
@@ -247,7 +246,7 @@ fn teams_change_nothing_but_the_winner() {
 /// Ending a free-for-all of four needs one seat to do it all: two survivors go on, whoever
 /// they are.
 #[test]
-fn without_teams_two_survivors_play_on() {
+pub fn without_teams_two_survivors_play_on() {
     let t = Tables::compile(CATALOG).unwrap();
     let mut g = reset(&config(4, DOMINATION), CATALOG, &t).unwrap();
     take_capital(&mut g, &t, 1, 3);
@@ -259,7 +258,7 @@ fn without_teams_two_survivors_play_on() {
 
 /// Teams are part of the state: exported, imported, and checked on the way in.
 #[test]
-fn teams_travel_with_the_state() {
+pub fn teams_travel_with_the_state() {
     let t = Tables::compile(CATALOG).unwrap();
     let g = game(&[0, 1, 1, 0], MIGHT, &t);
     assert_eq!(&g.fixed.teams[..], &[0, 1, 1, 0, 4]);
@@ -281,7 +280,7 @@ fn teams_travel_with_the_state() {
 }
 
 #[test]
-fn bad_teams_are_refused() {
+pub fn bad_teams_are_refused() {
     assert!(check_teams(&[0, 0, 1, 1], 4).is_ok());
     assert!(check_teams(&[0, 5, 3, 3, 3, 0], 6).is_ok());
     for (teams, seats, why) in [
@@ -302,12 +301,12 @@ fn bad_teams_are_refused() {
 
 /// The player selected in a turn-limited game is the ranking's first, whose team wins with it.
 #[test]
-fn a_turn_limit_goes_to_the_first_in_the_ranking() {
+pub fn a_turn_limit_goes_to_the_first_in_the_ranking() {
     let t = Tables::compile(CATALOG).unwrap();
     let mut g = game(&[0, 0, 1, 1], PERFECTION, &t);
     g.players[2].score = 100_000;
-    assert_eq!(turns::winner(&mut g).unwrap(), (3, false));
+    assert_eq!(rank(&mut g, &t), (3, false));
     g.current_turn = 30;
-    assert_eq!(turns::winner(&mut g).unwrap(), (3, true));
+    assert_eq!(rank(&mut g, &t), (3, true));
     assert_eq!(g.team_of(3), Some(1));
 }
