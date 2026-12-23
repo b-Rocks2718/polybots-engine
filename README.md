@@ -216,22 +216,10 @@ package. `ARCHITECTURE.md` lists what each one shows.
 
 ## Changes
 
-- **0.5.0:** faster GPU steps, mostly late in a game. A GPU step now gives each game 32 cooperating
-  threads in place of one, for trade routes, connected cities, views and legal moves. The results
-  are the same. On an RTX 3090, step only, against the code just before this change:
-  - 1 024 games, decisions 700 to 800: 17 times faster on 11 x 11 and 20 times on 16 x 16;
-    decisions 0 to 100: 3.6 and 4.9 times.
-  - Mixed game ages with restarts, end to end: about 2 times at 2 048 games, about 1.1 times at
-    16 384, where the GPU was already full.
-  - A batch takes 14 to 29 % more device memory than in 0.4.0, so a batch that nearly filled the
-    GPU may no longer fit, and `clone_slots` and `clone_pairs` are slower
-    (42 to 51 % in our tests), because a game now has room for 512 queued actions, up from 128.
-    Long Cymanti turns could overflow the old limit and stop the game.
-
-  `Batch.build_world_from_view` has a new optional argument, `peace_offers` (the peace offers
-  the seat has made that are still open), and its worlds have fixes: a lost city that rose from
-  the sea could stop the game, invisible units and the level of enemy temples gave away more than
-  the seat sees, and grown Cymanti fungi gave their city its population twice. The speedups and several of the fixes come from
+- **0.5.0:** games step faster, most of all late in a game, with identical results. Long Cymanti
+  turns no longer stop a game. `Batch.build_world_from_view` has several fixes and a new optional
+  argument, `peace_offers`. Batches use more memory than in 0.4.0, and copying games is slower.
+  Several of these changes come from
   [b-Rocks2718's fork](https://github.com/b-Rocks2718/polybots-engine); see `NOTICE`.
 - **0.4.0:** new opt-in optional output `scoreboard` (`int64 [games, 4, 2]`, `SCOREBOARD_FIELDS = ["seat", "score"]`) on both CPU and GPU backends ([python/README.md](python/README.md#optional-outputs)), listing `(seat, score)` for every non-Nature player from Turn 0 (viewer first, then remaining seats ascending; `-1` in unused rows and non-playing slots; never exposes tribe, relation, stars, or cities); added zero-D2H `GpuBatch::reset_device` and routed Python GPU `Batch.reset` through it (host reads still sync on demand); added GPU `Batch.clone_pairs` and CPU `Batch.build_world_from_view`.
 - **0.3.1:** `Batch.load` (`wire::decode`) now decodes all 80 queued action kinds the engine
