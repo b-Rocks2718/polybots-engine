@@ -7,6 +7,7 @@
 #include "step.h"
 #include "status.h"
 #include "outputs.h"
+#include "advance_warp.h"
 
 /* The batches' blocking streams order against the legacy default stream (ef_cuda_step_launch);
  * a per-thread default stream would drop that ordering. */
@@ -28,13 +29,7 @@ static int ef_caps_ok(EfCaps c) { return c.tiles >= 1 && c.tiles <= EF_MAX_TILES
 #define EF_MENU_AT(m, c, i) ((EfMenu *)((char *)(m) + ef_menu_size((c).rows) * (size_t)(i)))
 #define EF_CMENU_AT(m, c, i) ((const EfMenu *)((const char *)(m) + ef_menu_size((c).rows) * (size_t)(i)))
 
-/* the step, compiled once and called by both step kernels (inlining it into each doubled the
- * build time) */
-__device__ __noinline__ EfResult ef_device_advance(EfGame *g, const EfTables *t, const EfMove *m, int32_t *elapsed) {
-    return ef_advance(g, t, m, elapsed);
-}
-
-/* the legal list, compiled once like the step */
+/* the legal list, compiled once and called by the kernels that want one */
 __device__ __noinline__ EfResult ef_device_menu(const EfGame *g, EfCaps caps, const EfTables *t, EfMenuWork *w, EfMenu *m) {
     EfResult r = ef_game_check(g, caps.tiles, caps.units);
     m->len = 0;
@@ -109,46 +104,41 @@ typedef struct {
 } EfOut;
 static_assert(sizeof(EfOut) == 88, "EfOut must stay 88 bytes (keep optional pointers in EfOptional)");
 
-typedef uint64_t ef_alias_u64 __attribute__((may_alias));
-
-__device__ __forceinline__ EfResult ef_bcast_res(EfResult r) {
-    r.code = __shfl_sync(0xffffffffu, r.code, 0);
-    r.arg = __shfl_sync(0xffffffffu, r.arg, 0);
-    return r;
-}
-
-__device__ __forceinline__ uint64_t ef_bcast_u64(uint64_t v, int src) {
-    uint32_t lo = __shfl_sync(0xffffffffu, (uint32_t)v, src);
-    uint32_t hi = __shfl_sync(0xffffffffu, (uint32_t)(v >> 32), src);
-    return ((uint64_t)hi << 32) | (uint64_t)lo;
-}
-
-/* Lane-0 head of a slot run: advance (when index != -2), check winner/truncation; sets
- * *need_refresh = 1 when the slot stays active and needs view + menu. */
-__device__ __noinline__ EfResult ef_device_step_head(EfGame *g, const EfTables *t, EfMenu *m, int32_t index,
-                                                     int32_t *status, int32_t *winner, int *need_refresh) {
+/* The head of a slot run: advance (when index != -2), check winner/truncation; sets
+ * *need_refresh = 1 when the slot stays active and needs view + menu. Every lane gets the result; status, winner and
+ * need_refresh are lane 0's to write. */
+__device__ __noinline__ EfResult ef_device_step_head(EfGame *g, const EfTables *t, EfMenu *m, int32_t index, int32_t *status,
+                                                     int32_t *winner, int *need_refresh, int lane) {
     *need_refresh = 0;
+    EfResult r = ef_ok();
     if (index != -2) {
-        if (index < 0 || index >= m->len) return ef_err(EF_ERR_INVARIANT, __LINE__);
         EfMove move;
-        ef_move_of_row(g, &EF_ROWS(m)[index], &move);
         int32_t elapsed;
-        EF_TRY(ef_device_advance(g, t, &move, &elapsed));
+        if (lane == 0) {
+            if (index < 0 || index >= m->len) r = ef_err(EF_ERR_INVARIANT, __LINE__);
+            else ef_move_of_row(g, &EF_ROWS(m)[index], &move);
+        }
+        __syncwarp();
+        r = ef_bcast_res(r);
+        if (r.code == EF_OK) r = ef_advance_warp(g, t, &move, &elapsed, lane);
+        if (r.code != EF_OK) return r;
     }
-    m->len = 0;
-    int has;
-    EF_TRY(ef_frame_winner(g, &has, winner));
-    if (has) {
-        *status = EF_ENDED_STATUS;
-        return ef_ok();
+    if (lane == 0) {
+        int has;
+        m->len = 0;
+        r = ef_frame_winner(g, &has, winner);
+        if (r.code == EF_OK) {
+            if (has) {
+                *status = EF_ENDED_STATUS;
+            } else {
+                *winner = 0;
+                if (g->decisions == (uint64_t)g->action_limit) *status = EF_TRUNCATED;
+                else *need_refresh = 1;
+            }
+        }
     }
-    *winner = 0;
-    if (g->decisions == (uint64_t)g->action_limit) {
-        *status = EF_TRUNCATED;
-        return ef_ok();
-    }
-    *need_refresh = 1;
-    return ef_ok();
+    __syncwarp();
+    return ef_bcast_res(r);
 }
 
 /* Warp-cooperative view writer (32 lanes cooperate over tiles[0..n); exact sequential fallback on error). */
@@ -759,69 +749,75 @@ fallback:
     }
 }
 
-/* Phase 1 of split step (1 thread/block = 1 warp per game, blockDim = 1): zero inter-game warp
- * divergence in ef_device_advance while isolating its 255-reg / 7.7 KB stack footprint from k_step_refresh_warp. */
+/* Phase 1 of split step (1 warp per game, blockDim = (1, 32)): the rules, on lane 0 but for the parts the warp shares
+ * (advance_warp.h). Their 255-reg / 7.7 KB stack footprint stays out of k_step_refresh_warp. */
 __global__ void k_step_advance(EfGame *games, EfCaps caps, int count, const EfTables *tables, EfResult *checks,
                                EfMenu *menus, const int32_t *actions, int32_t *applied, int32_t *status,
                                int32_t *winners, EfResult *results, const int32_t *counts, uint32_t *word,
                                int32_t *step_state) {
-    int g = blockIdx.x;
+    const int g = blockIdx.x, lane = threadIdx.y;
     if (g >= count) return;
-    int32_t a = actions[g];
-    if (a == -1) {
-        applied[g] = 0;
-        if (status[g] != EF_PLAYING) atomicAdd(&word[0], 1u);
-        step_state[2 * g + 1] = 0;
+    const int32_t a = actions[g];
+    const int playing = status[g] == EF_PLAYING, runs = playing && a >= 0 && a < counts[g];
+    if (!runs) {
+        if (lane == 0) {
+            applied[g] = a == -1 ? 0 : 2;
+            if (!playing) atomicAdd(&word[0], 1u);
+            step_state[2 * g + 1] = 0;
+        }
         return;
     }
-    if (status[g] != EF_PLAYING || a < 0 || a >= counts[g]) {
-        applied[g] = 2;
-        if (status[g] != EF_PLAYING) atomicAdd(&word[0], 1u);
-        step_state[2 * g + 1] = 0;
-        return;
-    }
-    applied[g] = 1;
     EfMenu *m = EF_MENU_AT(menus, caps, g);
-    step_state[2 * g] = m->len;
     EfResult r = checks[g];
+    if (lane == 0) {
+        applied[g] = 1;
+        step_state[2 * g] = m->len;
+    }
+    __syncwarp();
     int need_refresh = 0;
     if (r.code == EF_OK)
-        r = ef_device_step_head(EF_AT(games, caps, g), tables, m, a, &status[g], &winners[g], &need_refresh);
-    results[g] = r;
-    step_state[2 * g + 1] = (r.code == EF_OK && need_refresh) ? 1 : 2;
+        r = ef_device_step_head(EF_AT(games, caps, g), tables, m, a, &status[g], &winners[g], &need_refresh, lane);
+    if (lane == 0) {
+        results[g] = r;
+        step_state[2 * g + 1] = (r.code == EF_OK && need_refresh) ? 1 : 2;
+    }
 }
 
 __global__ void k_slots_advance(EfGame *games, EfCaps caps, int count, const EfTables *tables, EfResult *checks,
                                 EfMenu *menus, const int32_t *index, int32_t *status, int32_t *winners,
                                 EfResult *results, int32_t *step_state) {
-    int g = blockIdx.x;
+    const int g = blockIdx.x, lane = threadIdx.y;
     if (g >= count) return;
-    int32_t idx = index[g];
-    if (idx == -1) {
-        step_state[2 * g + 1] = 0;
-        return;
-    }
+    const int32_t idx = index[g];
     EfMenu *m = EF_MENU_AT(menus, caps, g);
-    step_state[2 * g] = m->len;
-    if (idx <= -3) {
-        int32_t st = idx == -4 ? EF_FAILED : EF_REFUSED;
-        status[g] = st;
-        winners[g] = 0;
-        checks[g] = ef_err(EF_ERR_INVARIANT, __LINE__);
-        results[g] = checks[g];
-        step_state[2 * g + 1] = 3;
+    if (idx == -1 || idx <= -3) {
+        if (lane == 0) {
+            step_state[2 * g + 1] = 0;
+            if (idx <= -3) {
+                step_state[2 * g] = m->len;
+                status[g] = idx == -4 ? EF_FAILED : EF_REFUSED;
+                winners[g] = 0;
+                checks[g] = ef_err(EF_ERR_INVARIANT, __LINE__);
+                results[g] = checks[g];
+                step_state[2 * g + 1] = 3;
+            }
+        }
         return;
     }
     EfResult r = checks[g];
+    if (lane == 0) step_state[2 * g] = m->len;
+    __syncwarp();
     int need_refresh = 0;
     if (r.code == EF_OK)
-        r = ef_device_step_head(EF_AT(games, caps, g), tables, m, idx, &status[g], &winners[g], &need_refresh);
-    results[g] = r;
-    step_state[2 * g + 1] = (r.code == EF_OK && need_refresh) ? 1 : 2;
+        r = ef_device_step_head(EF_AT(games, caps, g), tables, m, idx, &status[g], &winners[g], &need_refresh, lane);
+    if (lane == 0) {
+        results[g] = r;
+        step_state[2 * g + 1] = (r.code == EF_OK && need_refresh) ? 1 : 2;
+    }
 }
 
 /* Phase 2 of split step (1 warp per game, blockDim = (1, 32)): view, warp-parallel menu, previews,
- * optional outputs, other_view, epilogue. Isolated from ef_device_advance for 2x SM occupancy & tiny stack. */
+ * optional outputs, other_view, epilogue. Isolated from the rules (k_step_advance) for 2x SM occupancy & tiny stack. */
 __global__ void __launch_bounds__(32, 16)
 k_step_refresh_warp(const EfGame *games, EfCaps caps, int count, const EfTables *tables, EfResult *checks,
                     EfMenuWork *work, EfMenu *menus, EfView *views, int32_t *status, int32_t *winners,
@@ -939,12 +935,16 @@ __global__ void k_views(const EfGame *games, EfCaps caps, int count, const EfTab
  * has not stopped since; a slot that stops keeps its reason and is not run again */
 __global__ void k_checked_advance(EfGame *games, EfCaps caps, int count, const EfTables *tables, const EfMove *moves,
                                   EfResult *checks, EfResult *results, int32_t *elapsed) {
-    int g = blockIdx.x * blockDim.x + threadIdx.x;
+    const int g = blockIdx.x, lane = threadIdx.y;
     if (g >= count) return;
-    if (checks[g].code != EF_OK) { results[g] = checks[g]; return; }
-    EfResult r = ef_device_advance(EF_AT(games, caps, g), tables, &moves[g], &elapsed[g]);
-    if (r.code != EF_OK) checks[g] = r;
-    results[g] = r;
+    EfResult r = checks[g];
+    const int runs = r.code == EF_OK;
+    __syncwarp();
+    if (runs) r = ef_advance_warp(EF_AT(games, caps, g), tables, &moves[g], &elapsed[g], lane);
+    if (lane == 0) {
+        if (r.code != EF_OK) checks[g] = r;
+        results[g] = r;
+    }
 }
 
 /* the persistent batch: views of the slots whose last check passed */
@@ -988,11 +988,14 @@ __global__ void k_check(const EfGame *games, EfCaps caps, int first, int count, 
 
 __global__ void k_advance(EfGame *games, EfCaps caps, int count, const EfTables *tables, const EfMove *moves, EfResult *results,
                           int32_t *elapsed) {
-    int g = blockIdx.x * blockDim.x + threadIdx.x;
+    const int g = blockIdx.x, lane = threadIdx.y;
     if (g >= count) return;
-    EfResult r = ef_game_check(EF_AT(games, caps, g), caps.tiles, caps.units);
-    if (r.code == EF_OK) r = ef_device_advance(EF_AT(games, caps, g), tables, &moves[g], &elapsed[g]);
-    results[g] = r;
+    EfResult r = ef_ok();
+    if (lane == 0) r = ef_game_check(EF_AT(games, caps, g), caps.tiles, caps.units);
+    __syncwarp();
+    r = ef_bcast_res(r);
+    if (r.code == EF_OK) r = ef_advance_warp(EF_AT(games, caps, g), tables, &moves[g], &elapsed[g], lane);
+    if (lane == 0) results[g] = r;
 }
 
 /* Copy `tables` to `d_tables`, giving it scratch for the searches of `count` threads; the
@@ -1605,7 +1608,7 @@ int ef_cuda_advance(EfGame *games, int32_t count, int32_t tile_cap, int32_t unit
     if (e == cudaSuccess) e = cudaMemcpy(d_moves, moves, n * sizeof(EfMove), cudaMemcpyHostToDevice);
     if (e == cudaSuccess) e = cudaMemset(d_elapsed, 0, n * sizeof(int32_t));
     if (e == cudaSuccess) {
-        k_advance<<<(unsigned)((count + 31) / 32), 32>>>(d_games, caps, count, d_tables, d_moves, d_results, d_elapsed);
+        k_advance<<<(unsigned)count, EF_ADVANCE_BLOCK>>>(d_games, caps, count, d_tables, d_moves, d_results, d_elapsed);
         e = cudaGetLastError();
     }
     if (e == cudaSuccess) e = cudaMemcpy(games, d_games, n * stride, cudaMemcpyDeviceToHost);
@@ -1660,7 +1663,7 @@ int ef_cuda_menus(const EfGame *games, int32_t count, int32_t tile_cap, int32_t 
 int ef_cuda_run_advance(EfDevice *d, int32_t threads) {
     if (threads <= 0 || threads > 1024) return (int)cudaErrorInvalidValue;
     if (d->games == 0) return 0;
-    k_checked_advance<<<(unsigned)((d->games + threads - 1) / threads), (unsigned)threads>>>(
+    k_checked_advance<<<(unsigned)d->games, EF_ADVANCE_BLOCK>>>(
         d->d_games, d->caps, d->games, d->d_tables, d->d_moves, d->d_checks, d->d_results, d->d_elapsed);
     cudaError_t e = cudaGetLastError();
     if (e == cudaSuccess) e = cudaDeviceSynchronize();
@@ -1690,7 +1693,7 @@ int ef_cuda_run_slots(EfDevice *d, const int32_t *index, int32_t threads) {
     cudaError_t e = ef_copy(d, d->d_index, index, (size_t)d->games * sizeof(int32_t), cudaMemcpyHostToDevice);
     if (e != cudaSuccess) return (int)e;
     if (d->games > 0) {
-        k_slots_advance<<<(unsigned)d->games, 1u>>>(
+        k_slots_advance<<<(unsigned)d->games, EF_ADVANCE_BLOCK>>>(
             d->d_games, d->caps, d->games, d->d_tables, d->d_checks, d->d_menus, d->d_index, d->d_status,
             d->d_winners, d->d_results, d->d_step_state);
         k_step_refresh_warp<<<dim3((unsigned)d->games, 1u, 1u), dim3(1u, 32u, 1u)>>>(
@@ -1805,7 +1808,7 @@ int ef_cuda_step_launch(EfDevice *d, uint64_t actions, int32_t threads) {
     cudaError_t e = cudaMemsetAsync(d->d_word, 0, 2 * sizeof(uint32_t), d->stream);
     if (e != cudaSuccess) return (int)e;
     if (d->games > 0) {
-        k_step_advance<<<(unsigned)d->games, 1u, 0, d->stream>>>(
+        k_step_advance<<<(unsigned)d->games, EF_ADVANCE_BLOCK, 0, d->stream>>>(
             d->d_games, d->caps, d->games, d->d_tables, d->d_checks, d->d_menus,
             (const int32_t *)(uintptr_t)actions, d->d_applied, d->d_status, d->d_winners, d->d_results, d->d_counts,
             d->d_word, d->d_step_state);
